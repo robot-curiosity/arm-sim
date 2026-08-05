@@ -287,6 +287,44 @@ def test_hidden_elements_stay_hidden():
         assert f'id="{element_id}"' in html
 
 
+def _app_js() -> str:
+    return (Path(__file__).parent / "static" / "app.js").read_text()
+
+
+def test_every_rebuilt_list_is_guarded():
+    """Regression: the poll rebuilt each list every 120 ms, whether or not anything
+    had changed. That closed open dropdowns and swallowed button presses, because a
+    click needs mousedown and mouseup to land on the same node. Any renderer that
+    clears a container must first check that its contents actually changed."""
+    source = _app_js()
+    for name in ("renderPoses", "renderMacroSelect", "renderSteps", "renderLog"):
+        start = source.index(f"function {name}(")
+        body = source[start : source.index("\n}", start)]
+        assert 'innerHTML = ""' in body or "innerHTML = entries" in body, (
+            f"{name} no longer rebuilds — drop it from this test"
+        )
+        assert "unchanged(" in body, f"{name} rebuilds unconditionally on every poll"
+
+
+def test_edits_redraw_the_step_list_immediately():
+    """The guards skip a redraw while focus is inside the list, which is exactly
+    where focus is when a step is reordered or removed. Those handlers must force."""
+    source = _app_js()
+    # render() is the poll path and must stay guarded; everything else is an edit.
+    start = source.index("function render(")
+    edits = source[:start] + source[source.index("\n}", start) :]
+    assert "renderSteps();" not in edits, "an edit path still calls renderSteps() unforced"
+    assert "renderSteps(true)" in edits
+
+
+def test_slider_release_is_tracked_on_the_document():
+    """Listening for the release on the slider itself misses one that lands off the
+    track, which froze every slider against server updates for the rest of the run."""
+    source = _app_js()
+    assert 'document.addEventListener("pointerup"' in source
+    assert "range.onmouseup" not in source
+
+
 @needs_model
 def test_watchdog_halts_a_live_run_when_the_browser_goes_quiet(studio):
     """A closed tab must not leave a macro running against unwatched hardware."""

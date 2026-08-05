@@ -180,7 +180,9 @@ input:focus, select:focus { outline: none; border-color: #3f4756; }
 .steps li.bad { border-color: var(--danger); background: #2a0d14; }
 .steps .kind { font-size: 10px; text-transform: uppercase; letter-spacing: .5px; color: var(--dim); width: 32px; flex: none; }
 .steps select, .steps input { padding: 3px 5px; font-size: 11px; }
-.steps .grow { flex: 1; min-width: 0; }
+/* min-width:0 let the select shrink until its own label was clipped away, so a
+   grip row set to "custom" showed an empty box. Keep enough width to read it. */
+.steps .grow { flex: 1; min-width: 5.5rem; }
 .steps .num { width: 52px; flex: none; }
 .steps .mv, .steps .rm {
   background: none; border: 0; color: #5b6270; cursor: pointer; padding: 0 2px; font-size: 11px;
