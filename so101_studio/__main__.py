@@ -43,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from arm import ForceError, ForceSettings  # noqa: E402
 from chain import Chain  # noqa: E402
-from motion import MotionLimits, ProfileError  # noqa: E402
+from motion import SHAPER_KINDS, MotionLimits, ProfileError, ShaperSettings  # noqa: E402
 from server import Studio, serve  # noqa: E402
 from state import Library  # noqa: E402
 
@@ -131,6 +131,19 @@ def main() -> int:
         "itself up.",
     )
     parser.add_argument(
+        "--shaper",
+        choices=("off", *SHAPER_KINDS),
+        default="off",
+        help="Input shaping to cancel ringing after a move. zvd/ei keep working when a "
+        "payload shifts the arm's frequency; zv is exact but only at the tuned one.",
+    )
+    parser.add_argument(
+        "--shaper-hz", type=float, default=3.0, help="Frequency the arm rings at, Hz"
+    )
+    parser.add_argument(
+        "--shaper-damping", type=float, default=0.08, help="Damping ratio of that ringing"
+    )
+    parser.add_argument(
         "--linear",
         action="store_true",
         help="Disable the motion profile and interpolate straight, as before. For "
@@ -207,8 +220,20 @@ def main() -> int:
         print(f"bad grip settings: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        shaper = ShaperSettings(
+            enabled=args.shaper != "off",
+            kind="zvd" if args.shaper == "off" else args.shaper,
+            freq_hz=args.shaper_hz,
+            damping=args.shaper_damping,
+        )
+        shaper.validate()
+    except ProfileError as exc:
+        print(f"bad shaper settings: {exc}", file=sys.stderr)
+        return 1
+
     studio = Studio(
-        library, chain, viewer, args.table_z, args.table_margin, args.fps, limits, force
+        library, chain, viewer, args.table_z, args.table_margin, args.fps, limits, force, shaper
     )
 
     if args.port:

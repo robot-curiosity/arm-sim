@@ -560,6 +560,108 @@ def test_profiling_cuts_jerk_against_plain_interpolation(studio):
     assert peak_jerk(True) < peak_jerk(False) / 5.0
 
 
+# ---------------------------------------------------------------- input shaping
+
+
+def _ring(command: np.ndarray, fps: float, freq_hz: float, damping: float = 0.08) -> float:
+    """Drive a damped second-order mode with a command and return the peak wobble
+    remaining after the command has stopped moving. This is the arm flexing on its
+    payload, which is the thing a shaper exists to cancel."""
+    omega = 2 * np.pi * freq_hz
+    dt = 1.0 / fps
+    held = np.concatenate([command, np.repeat(command[-1], int(3 * fps))])
+    x, v, out, sub = held[0], 0.0, [], 20
+    for target in held:
+        for _ in range(sub):
+            v += (omega**2 * (target - x) - 2 * damping * omega * v) * dt / sub
+            x += v * dt / sub
+        out.append(x)
+    return float(np.abs(np.array(out[len(command) :]) - held[-1]).max())
+
+
+def _shaped_command(shaper: motion.ShaperSettings, fps: float = 30.0) -> np.ndarray:
+    s = motion.scaling(int(1.0 * fps))
+    if shaper.enabled:
+        s = motion.shape_scaling(s, *motion.shaper_impulses(shaper), fps)
+    return np.concatenate([[0.0], s]) * 30.0  # a 30 degree move
+
+
+def test_shaper_impulses_sum_to_one_and_never_reverse():
+    """Amplitudes summing to 1 is what keeps a shaped move landing where the
+    unshaped one would; a negative impulse would drive the joint backwards."""
+    for kind in motion.SHAPER_KINDS:
+        times, amps = motion.shaper_impulses(motion.ShaperSettings(kind=kind, freq_hz=3.0))
+        assert amps.sum() == pytest.approx(1.0)
+        assert (amps > 0).all()
+        assert times[0] == 0.0 and np.all(np.diff(times) > 0)
+
+
+def test_shaping_cancels_the_ringing_it_is_tuned_for():
+    unshaped = _ring(_shaped_command(motion.ShaperSettings(enabled=False)), 30.0, 3.0)
+    for kind in ("zv", "zvd"):
+        shaped = _ring(_shaped_command(motion.ShaperSettings(True, kind, 3.0, 0.08)), 30.0, 3.0)
+        assert shaped < unshaped / 20, f"{kind}: {shaped:.4f} vs {unshaped:.4f}"
+
+
+def test_robust_shapers_keep_working_when_a_payload_shifts_the_frequency():
+    """The reason to prefer ZVD or EI. A payload lowers the arm's natural frequency,
+    so a shaper tuned on the empty arm is detuned exactly when something heavy is in
+    the jaws — which is when the ringing was complained about."""
+    loaded = 2.0  # tuned for 3 Hz, really ringing at 2
+    unshaped = _ring(_shaped_command(motion.ShaperSettings(enabled=False)), 30.0, loaded)
+    result = {
+        kind: _ring(_shaped_command(motion.ShaperSettings(True, kind, 3.0, 0.08)), 30.0, loaded)
+        for kind in motion.SHAPER_KINDS
+    }
+    assert result["zvd"] < result["zv"], result
+    assert result["ei"] < result["zv"], result
+    assert result["ei"] < unshaped / 4, result
+
+
+def test_a_shaped_move_still_lands_exactly_on_target():
+    """Shaping stretches a leg. If the tail did not settle on 1.0 every macro would
+    creep, and every later leg would be planned from the wrong place."""
+    for kind in motion.SHAPER_KINDS:
+        s = motion.scaling(45)
+        shaped = motion.shape_scaling(s, *motion.shaper_impulses(
+            motion.ShaperSettings(kind=kind, freq_hz=3.0)), 30.0)
+        assert shaped[-1] == 1.0
+        assert len(shaped) > len(s), "a shaper must lengthen the move"
+        assert np.all(np.diff(shaped) >= -1e-12), "shaped move reverses"
+        assert shaped.min() >= 0.0 and shaped.max() <= 1.0 + 1e-12
+
+
+@needs_model
+def test_a_shaped_plan_passes_every_existing_safeguard(studio):
+    """Shaping must compose with the checks rather than need exemptions from them."""
+    poses = studio.library.poses
+    names = list(poses)
+    macro = Macro("m", [MacroStep("goto", pose=n, duration=1.0) for n in names[:3]])
+    q0 = np.array(poses[names[0]].as_vector(), dtype=float)
+
+    plain = runner.plan(macro, poses, studio.chain, q0, fps=30.0)
+    shaped = runner.plan(
+        macro, poses, studio.chain, q0, fps=30.0,
+        shaper=motion.ShaperSettings(True, "zvd", 3.0, 0.08),
+    )
+    assert shaped.duration_s > plain.duration_s
+    for leg_plain, leg_shaped in zip(plain.legs, shaped.legs, strict=True):
+        if leg_plain.waypoints:
+            assert np.allclose(leg_shaped.waypoints[-1], leg_plain.waypoints[-1], atol=1e-6)
+
+
+def test_a_nonsense_shaper_is_refused():
+    for bad, match in (
+        ({"kind": "magic"}, "shaper must be one of"),
+        ({"freq_hz": 0.0}, "frequency"),
+        ({"freq_hz": 500.0}, "frequency"),
+        ({"damping": 1.0}, "damping"),
+        ({"damping": -0.1}, "damping"),
+    ):
+        with pytest.raises(motion.ProfileError, match=match):
+            motion.ShaperSettings(enabled=True, **bad).validate()
+
+
 # ---------------------------------------------------------------- safeguards
 
 

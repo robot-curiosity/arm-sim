@@ -40,7 +40,14 @@ from arm import (
     RealArm,
 )
 from chain import Chain
-from motion import MotionLimits, ProfileError
+from motion import (
+    SHAPER_KINDS,
+    MotionLimits,
+    ProfileError,
+    ShaperSettings,
+    residual_vibration,
+    shaper_impulses,
+)
 from state import ALL_JOINTS, ARM_JOINTS, Library, Macro, MacroStep, Pose
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -65,6 +72,7 @@ class Studio:
         fps: float,
         limits: MotionLimits | None = None,
         force: ForceSettings | None = None,
+        shaper: ShaperSettings | None = None,
     ):
         self.lock = threading.RLock()
         self.library = library
@@ -75,6 +83,7 @@ class Studio:
         self.fps = fps
         self.limits = limits or MotionLimits()
         self.force = force or ForceSettings()
+        self.shaper = shaper or ShaperSettings()
 
         try:
             self.joint_limits = chain.joint_limits()
@@ -117,6 +126,33 @@ class Studio:
         self.q = np.asarray(q, dtype=float).copy()
         self._render()
 
+    def _shaper_snapshot(self) -> dict[str, Any]:
+        s = self.shaper
+        out: dict[str, Any] = {
+            "enabled": s.enabled,
+            "kind": s.kind,
+            "freq_hz": s.freq_hz,
+            "damping": s.damping,
+            "kinds": list(SHAPER_KINDS),
+            "adds_ms": 0.0,
+            "residual": [],
+        }
+        if not s.enabled:
+            return out
+        try:
+            times, amps = shaper_impulses(s)
+        except ProfileError:
+            return out
+        out["adds_ms"] = float(times[-1] * 1000.0)
+        # What the shaper still cancels if the real frequency is not the tuned one,
+        # which is what a payload does. Shown so the choice of shaper is an informed
+        # one rather than a guess.
+        out["residual"] = [
+            [round(f, 2), round(residual_vibration(times, amps, f, s.damping) * 100.0, 1)]
+            for f in (s.freq_hz * r for r in (0.6, 0.8, 1.0, 1.25, 1.6))
+        ]
+        return out
+
     def snapshot(self) -> dict[str, Any]:
         q_arm = self.q[: len(ARM_JOINTS)]
         try:
@@ -144,6 +180,7 @@ class Studio:
                 "jerk": self.limits.jerk_deg_s3,
                 "smooth": self.limits.smooth,
             },
+            "shaper": self._shaper_snapshot(),
             "force": {
                 "guard": self.force.guard_deg,
                 "hold": self.force.hold_deg,
@@ -235,6 +272,7 @@ class Studio:
                 table_z=self.table_z,
                 table_margin=self.table_margin,
                 limits=self.limits,
+                shaper=self.shaper,
             )
         except runner.PreflightError as exc:
             self.run_state = _idle_run_state()
@@ -413,6 +451,30 @@ def handle_command(studio: Studio, body: dict[str, Any]) -> dict[str, Any]:
                 f"{proposed.jerk_deg_s3:g}°/s³"
                 + ("" if proposed.smooth else " (profile off — linear)")
             )
+
+        elif cmd == "set_shaper":
+            if studio.run_state["active"]:
+                raise UserError("cannot change the shaper while a run is in progress")
+            now = studio.shaper
+            try:
+                proposed = ShaperSettings(
+                    enabled=bool(body.get("enabled", now.enabled)),
+                    kind=str(body.get("kind", now.kind)),
+                    freq_hz=float(body.get("freq_hz", now.freq_hz)),
+                    damping=float(body.get("damping", now.damping)),
+                )
+                proposed.validate()
+            except (TypeError, ValueError, ProfileError) as exc:
+                raise UserError(str(exc)) from exc
+            studio.shaper = proposed
+            if proposed.enabled:
+                times, _ = shaper_impulses(proposed)
+                studio.note(
+                    f"input shaping: {proposed.kind.upper()} at {proposed.freq_hz:g} Hz, "
+                    f"ζ={proposed.damping:g} — adds {times[-1] * 1000:.0f} ms per move"
+                )
+            else:
+                studio.note("input shaping off")
 
         elif cmd == "set_force":
             if studio.run_state["active"]:

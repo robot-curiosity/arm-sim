@@ -191,7 +191,15 @@ input:focus, select:focus { outline: none; border-color: #3f4756; }
 .steps .rm:hover { color: var(--danger); }
 .steps .empty { color: #5b6270; font-style: italic; padding: 6px; }
 .stopempty { display: flex; align-items: center; gap: 3px; color: var(--warn); font-size: 10px; cursor: pointer; }
+.residual { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 8px; }
+.residual th { text-align: left; color: var(--dim); font-weight: 500; padding-bottom: 3px; }
+.residual td { padding: 1px 0; color: var(--dim); }
+.residual td.good { color: var(--accent); }
+.residual td.warn { color: var(--warn); }
+.residual td.bad { color: var(--danger); }
+
 .motion { display: flex; flex-direction: column; gap: 6px; }
+.motion select { flex: 1; min-width: 0; }
 .motion label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
 .motion label span { flex: 0 0 44px; }
 .motion label em { font-style: normal; font-size: 10px; }

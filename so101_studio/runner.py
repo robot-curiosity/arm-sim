@@ -37,7 +37,7 @@ import numpy as np
 import motion
 from arm import ArmLink, ForceSettings, grip_hold_angle, grip_stalled
 from chain import Chain
-from motion import MotionLimits, ProfileError
+from motion import MotionLimits, ProfileError, ShaperSettings
 from state import ARM_JOINTS, Macro, Pose
 
 N_ARM = len(ARM_JOINTS)
@@ -114,6 +114,7 @@ def plan(
     table_z: float | None = None,
     table_margin: float = 0.02,
     limits: MotionLimits | None = None,
+    shaper: ShaperSettings | None = None,
 ) -> Plan:
     """Expand a macro into validated waypoints. Raises PreflightError if any
     configuration along the way is unsafe."""
@@ -123,6 +124,10 @@ def plan(
 
     limits = limits or MotionLimits()
     limits.validate()
+
+    shaper = shaper or ShaperSettings()
+    shaper.validate()
+    impulses = motion.shaper_impulses(shaper) if shaper.enabled else None
     bounds = [chain.joint_limits()[j] for j in ARM_JOINTS] if check_self_collision else None
 
     q_start = np.asarray(q_start, dtype=float).copy()
@@ -171,8 +176,15 @@ def plan(
             # the limits just demanded, which puts the peak back over the ceiling by a
             # hair — the arithmetic must not undo its own safeguard.
             n_steps = max(1, int(np.ceil(duration * fps - 1e-9)))
-            duration = n_steps / fps
             scale = motion.scaling(n_steps, limits.smooth)
+
+            if impulses is not None:
+                # Shaping lengthens the leg by one shaper. It is a moving average with
+                # non-negative weights, so it can only lower the peaks the limits above
+                # were protecting — the stretch never has to be redone.
+                scale = motion.shape_scaling(scale, *impulses, fps)
+                n_steps = len(scale)
+            duration = n_steps / fps
             waypoints = []
             for i in range(1, n_steps + 1):
                 alpha = float(scale[i - 1])

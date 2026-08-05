@@ -83,6 +83,7 @@ function render() {
   renderPoses();
   renderSliders();
   renderMotion();
+  renderShaper();
   renderGrip();
   renderMacroSelect();
   renderSteps();
@@ -263,6 +264,61 @@ async function sendMotion() {
 ["mvel", "maccel", "mjerk", "msmooth"].forEach((id) => {
   $(id).onchange = sendMotion;
 });
+
+function renderShaper() {
+  const sh = S.shaper;
+  $("shaperpanel").hidden = !sh;
+  if (!sh) return;
+  const box = $("shaper");
+  if (focusInside(box)) return;
+
+  const sel = $("skind");
+  const want = sh.enabled ? sh.kind : "off";
+  const options = ["off", ...(sh.kinds || [])];
+  if (sel.options.length !== options.length) {
+    sel.innerHTML = "";
+    for (const k of options) {
+      const o = document.createElement("option");
+      o.value = k;
+      o.textContent = k === "off" ? "off" : k.toUpperCase();
+      sel.appendChild(o);
+    }
+  }
+  sel.value = want;
+  $("sfreq").value = sh.freq_hz;
+  $("sdamp").value = sh.damping;
+
+  const table = $("shaperresidual");
+  table.hidden = !sh.enabled || !(sh.residual || []).length;
+  if (!table.hidden) {
+    table.querySelector("tbody").innerHTML = sh.residual
+      .map(([hz, pct]) => {
+        const cls = pct < 10 ? "good" : pct < 30 ? "warn" : "bad";
+        return `<tr><td>${hz} Hz</td><td class="${cls}">${pct}%</td></tr>`;
+      })
+      .join("");
+  }
+  $("shaperhint").textContent = sh.enabled
+    ? `Adds ${Math.round(sh.adds_ms)} ms to every move. A payload lowers the real `
+      + `frequency, so pick a shaper that still works to the left of the tuned row.`
+    : "Cancels the ringing left after a move. Costs about half a period per move.";
+
+  const busy = !!(S.run && S.run.active);
+  box.querySelectorAll("input, select").forEach((i) => { i.disabled = busy; });
+}
+
+async function sendShaper() {
+  const kind = $("skind").value;
+  const out = await post("set_shaper", {
+    enabled: kind !== "off",
+    kind: kind === "off" ? undefined : kind,
+    freq_hz: parseFloat($("sfreq").value),
+    damping: parseFloat($("sdamp").value),
+  });
+  if (!out) { document.activeElement?.blur(); renderShaper(); }
+  return out;
+}
+["skind", "sfreq", "sdamp"].forEach((id) => { $(id).onchange = sendShaper; });
 
 function renderGrip() {
   const f = S.force;

@@ -72,6 +72,31 @@
       </p>
     </section>
 
+    <section class="panel" id="shaperpanel" hidden>
+      <h2>Input shaping</h2>
+      <div id="shaper" class="motion">
+        <label title="Cancels the ringing left after a move by splitting the command into impulses half a period apart">
+          <span>shaper</span>
+          <select id="skind"></select>
+        </label>
+        <label title="The frequency the arm rings at. A payload lowers it.">
+          <span>rings at</span>
+          <input id="sfreq" type="number" min="0.2" max="30" step="0.1">
+          <em>Hz</em>
+        </label>
+        <label title="How quickly that ringing dies away on its own. 0.05–0.1 is typical for a servo arm.">
+          <span>damping</span>
+          <input id="sdamp" type="number" min="0" max="0.9" step="0.01">
+          <em>ζ</em>
+        </label>
+      </div>
+      <table id="shaperresidual" class="residual" hidden>
+        <thead><tr><th>if it really rings at</th><th>wobble left</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint" id="shaperhint"></p>
+    </section>
+
     <section class="panel" id="gripsettings" hidden>
       <h2>Grip &amp; torque</h2>
       <div id="grip" class="motion">

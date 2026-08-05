@@ -49,6 +49,36 @@ Torque ceilings are written to `Torque_Limit`, which is RAM: they reset when the
 powered off, and are re-applied on connect. The EEPROM twin is deliberately left alone,
 since a mistake there would survive the reboot that should undo it.
 
+## Input shaping
+
+A smooth profile stops the *command* from containing a sudden change. It does nothing
+about the arm ringing at its own natural frequency once the move is over — and a
+payload lowers that frequency, which is why the wobble comes back only when something
+heavy is in the jaws.
+
+Input shaping splits each move into impulses spaced half a damped period apart, so the
+vibration the first excites is cancelled by the second. Simulated against a damped mode
+on a 30° move:
+
+| | move | wobble @3 Hz | wobble @2 Hz (loaded) |
+|---|---|---|---|
+| linear, no shaper | 1.00s | 4.851° | 5.810° |
+| profiled, no shaper | 1.63s | 0.118° | 0.449° |
+| profiled + ZVD @3 Hz | 1.97s | 0.000° | 0.089° |
+| profiled + EI @3 Hz | 1.97s | 0.006° | **0.077°** |
+
+`zv` cancels perfectly at the frequency it is told and falls apart either side of it.
+`zvd` and `ei` give up a little at the tuned frequency to keep working when a payload
+moves it — which is the case worth designing for. The panel shows what is left at
+0.6×–1.6× the tuned frequency, so the choice is informed rather than guessed.
+
+```bash
+uv run python so101_studio --shaper ei --shaper-hz 3 --shaper-damping 0.08
+```
+
+To find the frequency: run a macro, watch the arm settle, and count the wobbles per
+second. Tune with the payload you actually carry.
+
 Speed, acceleration and jerk are also editable live in the Motion panel. Jerk is the
 one to reach for: lower means gentler and slower, and it is what trades settling time
 against ringing. Measured on the bundled macros, profiling cuts peak jerk by 30–43×

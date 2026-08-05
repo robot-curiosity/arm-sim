@@ -121,6 +121,118 @@ def min_duration(distance_deg: float, limits: MotionLimits) -> float:
     )
 
 
+# ---------------------------------------------------------------- input shaping
+#
+# A smooth profile stops the *commanded* motion from containing a sudden change. It
+# does nothing about the arm ringing at its own natural frequency once the move is
+# over, which is a property of the structure and its payload, not of the command.
+#
+# Input shaping (Singer & Seering) convolves the command with a short burst of
+# impulses spaced half a damped period apart. The vibration the first impulse excites
+# is met, half a cycle later, by the vibration the second excites, exactly out of
+# phase. They cancel. The cost is that the move takes one shaper length longer.
+#
+# This matters most with a payload, because mass lowers the natural frequency: a
+# shaper tuned for the empty arm is detuned exactly when something heavy is in the
+# jaws. That is what ZVD and EI buy over ZV — they keep cancelling when the real
+# frequency is not the one they were told.
+
+SHAPER_KINDS = ("zv", "zvd", "ei")
+
+# What EI is allowed to leave behind, as a fraction. Trading a sliver of residual
+# vibration for a much wider band of frequencies is the entire point of the shaper.
+EI_TOLERABLE_VIBRATION = 0.05
+
+
+@dataclass(frozen=True)
+class ShaperSettings:
+    """Which shaper, and the mode it is aimed at."""
+
+    enabled: bool = False
+    kind: str = "zvd"
+    freq_hz: float = 3.0
+    damping: float = 0.08
+
+    def validate(self) -> None:
+        if self.kind not in SHAPER_KINDS:
+            raise ProfileError(f"shaper must be one of {', '.join(SHAPER_KINDS)}, got {self.kind!r}")
+        if not np.isfinite(self.freq_hz) or not 0.2 <= self.freq_hz <= 30.0:
+            raise ProfileError(f"shaper frequency must be 0.2–30 Hz, got {self.freq_hz!r}")
+        if not np.isfinite(self.damping) or not 0.0 <= self.damping < 1.0:
+            raise ProfileError(f"damping ratio must be 0 ≤ ζ < 1, got {self.damping!r}")
+
+
+def shaper_impulses(settings: ShaperSettings) -> tuple[np.ndarray, np.ndarray]:
+    """Impulse times in seconds and their amplitudes, which always sum to 1.
+
+    Summing to 1 is what keeps the move landing on the same place it would have
+    without a shaper; anything else would quietly rescale every macro.
+    """
+    settings.validate()
+    zeta = float(settings.damping)
+    omega = 2.0 * np.pi * float(settings.freq_hz)
+    damped_period = 2.0 * np.pi / (omega * np.sqrt(1.0 - zeta**2))
+    k = float(np.exp(-zeta * np.pi / np.sqrt(1.0 - zeta**2)))
+    half = damped_period / 2.0
+
+    if settings.kind == "zv":
+        times = np.array([0.0, half])
+        amps = np.array([1.0, k])
+    elif settings.kind == "zvd":
+        times = np.array([0.0, half, 2.0 * half])
+        amps = np.array([1.0, 2.0 * k, k**2])
+    else:  # ei
+        # The textbook EI amplitudes are derived undamped. Rather than trust them at
+        # the damping we actually have, residual_vibration() below measures what this
+        # sequence really achieves, and the tests assert on the measurement.
+        v = EI_TOLERABLE_VIBRATION
+        times = np.array([0.0, half, 2.0 * half])
+        amps = np.array([(1.0 + v) / 4.0, (1.0 - v) / 2.0, (1.0 + v) / 4.0])
+
+    amps = amps / amps.sum()
+    if (amps < 0).any():
+        raise ProfileError("shaper produced a negative impulse — it would reverse the move")
+    return times, amps
+
+
+def residual_vibration(
+    times: np.ndarray, amps: np.ndarray, freq_hz: float, damping: float
+) -> float:
+    """Vibration left after the move, as a fraction of what no shaper would leave.
+
+    Measured against a real frequency that need not be the one the shaper was tuned
+    for, which is how a payload is accounted for: pass the loaded frequency and see
+    what the shaper still cancels.
+    """
+    zeta = float(damping)
+    omega = 2.0 * np.pi * float(freq_hz)
+    omega_d = omega * np.sqrt(1.0 - zeta**2)
+    decay = np.exp(zeta * omega * times)
+    cosine = float(np.sum(amps * decay * np.cos(omega_d * times)))
+    sine = float(np.sum(amps * decay * np.sin(omega_d * times)))
+    return float(np.exp(-zeta * omega * times[-1]) * np.hypot(cosine, sine))
+
+
+def shape_scaling(s: np.ndarray, times: np.ndarray, amps: np.ndarray, fps: float) -> np.ndarray:
+    """Convolve a time scaling with a shaper, in whole samples.
+
+    Shaping the scalar rather than the joint angles is deliberate: every joint shares
+    one s, so the shaped move stays on the same straight line through joint space and
+    remains something the collision check has already had a look at.
+    """
+    delays = np.rint(np.asarray(times) * fps).astype(int)
+    n = len(s)
+    out = np.zeros(n + int(delays.max()))
+    for delay, amp in zip(delays, amps, strict=True):
+        idx = np.arange(len(out)) - delay
+        # Before the move the scaling is 0; after it, the target is held at 1. Holding
+        # 1 is what lets the tail settle exactly on the target rather than short of it.
+        contribution = np.where(idx < 0, 0.0, s[np.clip(idx, 0, n - 1)])
+        out += amp * contribution
+    out[-1] = 1.0
+    return out
+
+
 def scaling(n_steps: int, smooth: bool = True) -> np.ndarray:
     """`n_steps` values of s, for the waypoints after the start and up to the end.
 
