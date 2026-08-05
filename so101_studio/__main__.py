@@ -30,6 +30,7 @@ Then connect real hardware from the UI, or pre-fill the port:
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 import threading
 import time
@@ -58,6 +59,22 @@ def data_path(relative: str) -> Path:
     """
     local = Path(relative)
     return local if local.exists() else REPO_ROOT / relative
+
+
+def _stale_viewers() -> list[str]:
+    """PIDs of meshcat servers whose studio is gone, so they were reparented to init."""
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1] == "1" and "meshcat.servers.zmqserver" in parts[2]:
+            found.append(parts[0])
+    return found
 
 
 def main() -> int:
@@ -130,6 +147,16 @@ def main() -> int:
             meshcat_url = viewer.url
         except Exception as exc:
             print(f"note: 3D view unavailable ({exc}) — continuing without it", file=sys.stderr)
+            # meshcat runs its own server in a child process that outlives a studio
+            # killed abruptly. Those orphans keep their ports, and enough of them
+            # leaves none free, which surfaces only as "3D view unavailable".
+            stale = _stale_viewers()
+            if stale:
+                print(
+                    f"      {len(stale)} orphaned meshcat server(s) still holding ports. To clear:\n"
+                    f"      kill {' '.join(stale)}",
+                    file=sys.stderr,
+                )
 
     try:
         limits = MotionLimits(

@@ -204,7 +204,8 @@ def plan(
             try:
                 warnings.extend(
                     motion.check(
-                        waypoints, q, target, duration, fps, limits, bounds, step.describe()
+                        waypoints, q, target, duration, fps, limits, bounds,
+                        step.describe(), list(ARM_JOINTS),
                     )
                 )
             except ProfileError as exc:

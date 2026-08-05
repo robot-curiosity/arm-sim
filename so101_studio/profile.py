@@ -61,6 +61,12 @@ PEAK_JERK = float(np.abs(np.polyval(_S3, _GRID)).max())  # ~52.5
 MAX_LEG_SECONDS = 120.0
 MAX_PLAN_WAYPOINTS = 200_000
 
+# How far outside the URDF's joint limits a real pose is allowed to sit. The model is
+# slightly tighter than the servos, so a genuinely parked arm reads a few degrees out
+# and a taught pose is by definition somewhere the arm reached. Beyond this it is not
+# model imprecision any more, it is a bad number.
+JOINT_LIMIT_SLACK_DEG = 15.0
+
 # The checks below re-derive velocity, acceleration and jerk from the discrete
 # waypoints by finite difference. On a short leg there are few samples and each
 # difference amplifies the discretisation error of the one before, so the tolerance
@@ -138,6 +144,7 @@ def check(
     limits: MotionLimits,
     joint_bounds: list[tuple[float, float]] | None,
     label: str,
+    joint_names: list[str] | None = None,
 ) -> list[str]:
     """Re-measure a generated leg and refuse it if anything is off.
 
@@ -181,11 +188,36 @@ def check(
 
     if joint_bounds is not None:
         for j, (low, high) in enumerate(joint_bounds[: q.shape[1]]):
-            col = q[:, j]
-            if col.min() < low - 1e-6 or col.max() > high + 1e-6:
+            # The URDF's limits are slightly tighter than what the servos actually
+            # allow, so a real parked pose can sit outside them, and a taught pose is
+            # by definition somewhere the arm reached. Same rule as contacts that are
+            # already present when a macro starts: what is true at either end of the
+            # leg is tolerated, and only going further out than both is a fault.
+            name = joint_names[j] if joint_names and j < len(joint_names) else f"joint {j}"
+            lo_end = min(float(q_from[j]), float(q_to[j]))
+            hi_end = max(float(q_from[j]), float(q_to[j]))
+
+            # Slack covers the model being tighter than the servos. Past that an
+            # endpoint is not model imprecision, it is a bad number, and tolerating it
+            # would let a corrupt pose drive the arm into its own hard stops.
+            if lo_end < low - JOINT_LIMIT_SLACK_DEG or hi_end > high + JOINT_LIMIT_SLACK_DEG:
                 raise ProfileError(
-                    f"'{label}' drives joint {j} to {col.min():.1f}..{col.max():.1f}°, "
-                    f"outside its {low:.1f}..{high:.1f}° limit"
+                    f"'{label}' asks {name} for {lo_end:.1f}..{hi_end:.1f}°, far outside "
+                    f"its {low:.1f}..{high:.1f}° limit"
+                )
+
+            lo_ok = min(low, lo_end)
+            hi_ok = max(high, hi_end)
+            col = q[:, j]
+            if col.min() < lo_ok - 1e-6 or col.max() > hi_ok + 1e-6:
+                raise ProfileError(
+                    f"'{label}' drives {name} to {col.min():.1f}..{col.max():.1f}°, "
+                    f"beyond both ends of its own move and outside {low:.1f}..{high:.1f}°"
+                )
+            if lo_ok < low - 1e-6 or hi_ok > high + 1e-6:
+                notes.append(
+                    f"{name} sits at {lo_ok if lo_ok < low else hi_ok:.1f}°, outside the "
+                    f"model's {low:.0f}..{high:.0f}° limit — tolerated, not corrected"
                 )
 
     # Finite differences of what will actually be sent, including the step from the

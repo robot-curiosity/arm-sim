@@ -37,7 +37,7 @@ import runner  # noqa: E402
 from arm import NoArm, grip_stalled  # noqa: E402
 from chain import Chain  # noqa: E402
 from server import Studio, UserError, handle_command  # noqa: E402
-from state import Library, Macro, MacroStep, Pose  # noqa: E402
+from state import ALL_JOINTS, Library, Macro, MacroStep, Pose  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 URDF = REPO / "SO101" / "so101_new_calib.urdf"
@@ -406,6 +406,41 @@ def test_a_later_grip_is_not_pinned_by_an_earlier_stall(studio):
     )
 
 
+def test_engaging_torque_adopts_the_current_pose_first():
+    """A Feetech servo waking up drives to its stored goal, not to where it is. After
+    the arm has been moved by hand with torque off -- the whole reason for releasing
+    it -- that goal is stale, so enabling torque alone snaps the arm back to whatever
+    was last commanded. Observed for real: a parked arm would have jumped to the end
+    pose of a macro that ran twenty minutes earlier."""
+    from arm import RealArm
+
+    order: list[str] = []
+    here = {f"{j}.pos": 12.0 for j in ALL_JOINTS}
+
+    class FakeBus:
+        def enable_torque(self):
+            order.append("enable_torque")
+
+    class FakeRobot:
+        bus = FakeBus()
+
+        def get_observation(self):
+            order.append("read")
+            return here
+
+        def send_action(self, action):
+            order.append("write")
+            assert action == here, "must adopt exactly where the arm is now"
+
+    link = object.__new__(RealArm)
+    link.robot = FakeRobot()
+    link.torque = False
+    link.hold_torque()
+
+    assert order == ["read", "write", "enable_torque"], order
+    assert link.torque is True
+
+
 def test_grip_hold_angle_never_asks_for_more_than_was_asked_for():
     from arm import grip_hold_angle
 
@@ -491,14 +526,30 @@ def test_a_rogue_trajectory_is_caught_before_it_is_sent(corrupt, expected):
         motion.check(waypoints, q_from, q_to, 1.0, 30.0, motion.MotionLimits(), None, "leg")
 
 
-def test_a_trajectory_outside_the_joint_limits_is_refused():
+def test_a_pose_far_outside_the_joint_limits_is_refused():
     q_from = np.zeros(6)
-    q_to = np.full(6, 200.0)  # past every real joint limit
-    waypoints = [q_from + s * (q_to - q_from) for s in motion.scaling(60)]
+    q_to = np.full(6, 200.0)  # not model slack, a bad number
+    waypoints = [q_from + s * (q_to - q_from) for s in motion.scaling(600)]
     bounds = [(-110.0, 110.0)] * 6
 
-    with pytest.raises(motion.ProfileError, match="outside its"):
-        motion.check(waypoints, q_from, q_to, 2.0, 30.0, motion.MotionLimits(), bounds, "leg")
+    with pytest.raises(motion.ProfileError, match="far outside"):
+        motion.check(waypoints, q_from, q_to, 20.0, 30.0, motion.MotionLimits(), bounds, "leg")
+
+
+def test_a_pose_just_outside_the_joint_limits_is_tolerated():
+    """The real arm parks at shoulder_lift -104.8° against a -100° model limit. That
+    is the model being tighter than the servos, and blocking on it stops every macro
+    from a parked start — the same reason contacts present at the start are tolerated."""
+    q_from = np.full(6, -104.8)
+    q_to = np.full(6, -104.8)  # a grip: the arm joints do not move at all
+    waypoints = [q_from + s * (q_to - q_from) for s in motion.scaling(30)]
+    bounds = [(-100.0, 100.0)] * 6
+
+    notes = motion.check(
+        waypoints, q_from, q_to, 1.0, 30.0, motion.MotionLimits(), bounds, "grip close",
+        ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"],
+    )
+    assert any("shoulder_lift" in n and "tolerated" in n for n in notes), notes
 
 
 @needs_model

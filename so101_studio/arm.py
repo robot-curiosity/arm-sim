@@ -128,6 +128,12 @@ class RealArm:
         self.torque = False
 
     def hold_torque(self) -> None:
+        # A servo waking up drives to its stored goal position, not to wherever it
+        # happens to be. If the arm was moved by hand while torque was off -- which is
+        # the whole point of releasing it -- that goal is stale, and simply enabling
+        # torque snaps the arm back to where it was last commanded. Adopt the current
+        # position as the goal first, so engaging torque holds instead of moving.
+        self.write(self.read())
         self.robot.bus.enable_torque()
         self.torque = True
 
