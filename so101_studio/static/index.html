@@ -72,6 +72,36 @@
       </p>
     </section>
 
+    <section class="panel" id="gripsettings" hidden>
+      <h2>Grip &amp; torque</h2>
+      <div id="grip" class="motion">
+        <label title="How far short of the commanded angle counts as the jaws having found something. Smaller is more sensitive, and more likely to mistake servo lag for an object.">
+          <span>guard</span>
+          <input id="fguard" type="number" min="0.1" max="30" step="0.1">
+          <em>°</em>
+        </label>
+        <label title="How far past the stall to keep commanding. More is a firmer squeeze and more standing current.">
+          <span>firmness</span>
+          <input id="fhold" type="number" min="0" max="15" step="0.5">
+          <em>°</em>
+        </label>
+        <label title="Ceiling on gripper current. Lower cannot crush, and cannot overload.">
+          <span>grip</span>
+          <input id="fgriptq" type="number" max="100" step="5">
+          <em>% torque</em>
+        </label>
+        <label title="Ceiling on arm-joint current. Floored, because the arm has to hold itself up.">
+          <span>arm</span>
+          <input id="farmtq" type="number" max="100" step="5">
+          <em>% torque</em>
+        </label>
+      </div>
+      <p class="hint" id="griphint">
+        Torque ceilings are volatile and reset when the arm is powered off. They are
+        re-applied on connect.
+      </p>
+    </section>
+
     <section class="panel">
       <h2>Macro</h2>
       <div class="row">

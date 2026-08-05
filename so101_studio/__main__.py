@@ -41,8 +41,9 @@ from pathlib import Path
 # by bare name. Repeated here so `python so101_studio/__main__.py` works too.
 sys.path.insert(0, str(Path(__file__).parent))
 
+from arm import ForceError, ForceSettings  # noqa: E402
 from chain import Chain  # noqa: E402
-from profile import MotionLimits, ProfileError  # noqa: E402
+from motion import MotionLimits, ProfileError  # noqa: E402
 from server import Studio, serve  # noqa: E402
 from state import Library  # noqa: E402
 
@@ -104,6 +105,30 @@ def main() -> int:
         default=9000.0,
         help="Joint jerk ceiling, °/s³. Lower is gentler and slower; this is the knob "
         "that trades settling time against ringing.",
+    )
+    parser.add_argument(
+        "--guard",
+        type=float,
+        default=2.0,
+        help="Degrees short of the commanded jaw angle that count as stalled. Smaller "
+        "is more sensitive to a faint grip, and more prone to calling servo lag an object.",
+    )
+    parser.add_argument(
+        "--grip-firmness",
+        type=float,
+        default=2.0,
+        help="Degrees past the stall to keep commanding once the jaws stop. More is a "
+        "firmer squeeze and more standing current.",
+    )
+    parser.add_argument(
+        "--grip-torque", type=float, default=100.0, help="Gripper torque ceiling, %% of full"
+    )
+    parser.add_argument(
+        "--arm-torque",
+        type=float,
+        default=100.0,
+        help="Arm-joint torque ceiling, %% of full. Floored, since the arm has to hold "
+        "itself up.",
     )
     parser.add_argument(
         "--linear",
@@ -170,7 +195,21 @@ def main() -> int:
         print(f"bad motion limits: {exc}", file=sys.stderr)
         return 1
 
-    studio = Studio(library, chain, viewer, args.table_z, args.table_margin, args.fps, limits)
+    try:
+        force = ForceSettings(
+            guard_deg=args.guard,
+            hold_deg=args.grip_firmness,
+            grip_torque_pct=args.grip_torque,
+            arm_torque_pct=args.arm_torque,
+        )
+        force.validate()
+    except ForceError as exc:
+        print(f"bad grip settings: {exc}", file=sys.stderr)
+        return 1
+
+    studio = Studio(
+        library, chain, viewer, args.table_z, args.table_margin, args.fps, limits, force
+    )
 
     if args.port:
         try:

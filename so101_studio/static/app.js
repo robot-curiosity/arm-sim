@@ -83,6 +83,7 @@ function render() {
   renderPoses();
   renderSliders();
   renderMotion();
+  renderGrip();
   renderMacroSelect();
   renderSteps();
   renderReadouts();
@@ -262,6 +263,39 @@ async function sendMotion() {
 ["mvel", "maccel", "mjerk", "msmooth"].forEach((id) => {
   $(id).onchange = sendMotion;
 });
+
+function renderGrip() {
+  const f = S.force;
+  $("gripsettings").hidden = !f;
+  if (!f) return;
+  const box = $("grip");
+  if (focusInside(box)) return;
+  $("fguard").value = f.guard;
+  $("fhold").value = f.hold;
+  $("fgriptq").value = f.grip_torque;
+  $("farmtq").value = f.arm_torque;
+  // The floors come from the server, so the spinner cannot walk into a value it
+  // would then reject.
+  $("fgriptq").min = f.min_grip_torque;
+  $("farmtq").min = f.min_arm_torque;
+  $("griphint").textContent = S.connected
+    ? "Torque ceilings reset when the arm is powered off, and are re-applied on connect."
+    : "Applied to the servos on connect. Guard and firmness apply to live runs only.";
+  const busy = !!(S.run && S.run.active);
+  box.querySelectorAll("input").forEach((i) => { i.disabled = busy; });
+}
+
+async function sendGrip() {
+  const out = await post("set_force", {
+    guard: parseFloat($("fguard").value),
+    hold: parseFloat($("fhold").value),
+    grip_torque: parseFloat($("fgriptq").value),
+    arm_torque: parseFloat($("farmtq").value),
+  });
+  if (!out) { document.activeElement?.blur(); renderGrip(); }
+  return out;
+}
+["fguard", "fhold", "fgriptq", "farmtq"].forEach((id) => { $(id).onchange = sendGrip; });
 
 function renderMacroSelect() {
   const sel = $("macroselect");

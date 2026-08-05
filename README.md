@@ -32,6 +32,23 @@ uv run python so101_studio --max-jerk 2000               # gentler, slower motio
 uv run python so101_studio --linear                      # profile off, for comparison
 ```
 
+```bash
+uv run python so101_studio --grip-torque 35 --guard 4   # gentler, less trigger-happy grip
+```
+
+Grip and torque are editable live too:
+
+| knob | what it does |
+|---|---|
+| **guard** | Degrees short of the commanded angle that count as the jaws having found something. Smaller is more sensitive, and more likely to mistake servo lag for an object |
+| **firmness** | Degrees past the stall to keep commanding. More is a firmer squeeze and more standing current |
+| **grip torque** | Ceiling on gripper current. Low enough cannot crush, and cannot overload |
+| **arm torque** | Ceiling on arm-joint current. Floored at 25%, because the arm has to hold itself up |
+
+Torque ceilings are written to `Torque_Limit`, which is RAM: they reset when the arm is
+powered off, and are re-applied on connect. The EEPROM twin is deliberately left alone,
+since a mistake there would survive the reboot that should undo it.
+
 Speed, acceleration and jerk are also editable live in the Motion panel. Jerk is the
 one to reach for: lower means gentler and slower, and it is what trades settling time
 against ringing. Measured on the bundled macros, profiling cuts peak jerk by 30–43×

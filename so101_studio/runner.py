@@ -34,10 +34,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
-import profile as motion
-from arm import ArmLink, grip_hold_angle, grip_stalled
+import motion
+from arm import ArmLink, ForceSettings, grip_hold_angle, grip_stalled
 from chain import Chain
-from profile import MotionLimits, ProfileError
+from motion import MotionLimits, ProfileError
 from state import ARM_JOINTS, Macro, Pose
 
 N_ARM = len(ARM_JOINTS)
@@ -240,12 +240,15 @@ def execute(
     arm: ArmLink,
     stop: threading.Event | None = None,
     time_scale: float = 1.0,
+    force: ForceSettings | None = None,
 ) -> Iterator[RunEvent]:
     """Replay a plan in real time. Yields events for the UI to display.
 
     `stop` is checked between every waypoint, so a halt takes at most one tick.
     """
     stop = stop or threading.Event()
+    force = force or ForceSettings()
+    force.validate()
     dt = 1.0 / (plan_.fps * max(0.01, time_scale))
     done_waypoints = 0
     total = max(1, plan_.total_waypoints)
@@ -316,11 +319,11 @@ def execute(
                 # Easing off is about servo current, so it applies to any stall in
                 # either direction — jaws that cannot quite reach their open angle
                 # strain exactly as hard as jaws holding an object.
-                holding = grip_stalled(leg.jaw_target, float(reached[JAW]))
+                holding = grip_stalled(leg.jaw_target, float(reached[JAW]), force.guard_deg)
                 if holding:
                     # Immediately, not just for the legs that follow: a macro ending on
                     # its grip would otherwise strain for as long as the arm is powered.
-                    jaw_hold = grip_hold_angle(leg.jaw_target, float(reached[JAW]))
+                    jaw_hold = grip_hold_angle(leg.jaw_target, float(reached[JAW]), force.hold_deg)
                     eased = reached.copy()
                     eased[JAW] = jaw_hold
                     arm.write(eased)

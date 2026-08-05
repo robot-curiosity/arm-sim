@@ -32,7 +32,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import profile as motion  # noqa: E402
+import motion  # noqa: E402
 import runner  # noqa: E402
 from arm import NoArm, grip_stalled  # noqa: E402
 from chain import Chain  # noqa: E402
@@ -406,6 +406,69 @@ def test_a_later_grip_is_not_pinned_by_an_earlier_stall(studio):
     )
 
 
+def test_arm_torque_cannot_be_starved_below_holding_its_own_weight():
+    """The arm joints hold the arm up. A ceiling low enough to be interesting for the
+    gripper would let the arm sag or fold, so there is a floor no setting may pass."""
+    from arm import MIN_ARM_TORQUE_PCT, ForceError, ForceSettings
+
+    with pytest.raises(ForceError, match="cannot hold itself up"):
+        ForceSettings(arm_torque_pct=MIN_ARM_TORQUE_PCT - 1).validate()
+    ForceSettings(arm_torque_pct=MIN_ARM_TORQUE_PCT).validate()
+
+    # The gripper carries only what it holds, so it is allowed much lower.
+    ForceSettings(grip_torque_pct=10.0).validate()
+    with pytest.raises(ForceError, match="grip torque"):
+        ForceSettings(grip_torque_pct=0.0).validate()
+
+
+def test_guard_and_firmness_are_range_checked():
+    from arm import ForceError, ForceSettings
+
+    for bad, match in (
+        ({"guard_deg": 0.0}, "guard"),
+        ({"guard_deg": 90.0}, "guard"),
+        ({"hold_deg": -1.0}, "firmness"),
+        ({"hold_deg": 40.0}, "firmness"),
+    ):
+        with pytest.raises(ForceError, match=match):
+            ForceSettings(**bad).validate()
+
+
+def test_a_looser_guard_stops_calling_servo_lag_an_object():
+    """The whole point of the knob: at what gap do the jaws count as holding."""
+    from arm import grip_hold_angle, grip_stalled
+
+    assert grip_stalled(0.0, 3.0, guard_deg=2.0) is True
+    assert grip_stalled(0.0, 3.0, guard_deg=5.0) is False
+
+    # Firmness sets how far past the stall it keeps pulling.
+    assert grip_hold_angle(0.0, 20.0, hold_deg=1.0) == pytest.approx(19.0)
+    assert grip_hold_angle(0.0, 20.0, hold_deg=8.0) == pytest.approx(12.0)
+
+
+def test_torque_ceilings_are_written_to_every_servo_as_raw_units():
+    """Torque_Limit counts raw 0.1% units, not joint angles, so it must bypass the
+    bus's normalisation. It is also RAM: the EEPROM twin is deliberately untouched,
+    because a mistake there survives the reboot that would otherwise undo it."""
+    from arm import TORQUE_LIMIT_REGISTER, ForceSettings, RealArm
+
+    writes: list[tuple] = []
+
+    class FakeBus:
+        def write(self, data_name, motor, value, *, normalize=True, num_retry=0):
+            writes.append((data_name, motor, value, normalize))
+
+    link = object.__new__(RealArm)
+    link.robot = type("R", (), {"bus": FakeBus()})()
+    link.apply_force(ForceSettings(grip_torque_pct=30.0, arm_torque_pct=80.0))
+
+    assert {w[1] for w in writes} == set(ALL_JOINTS), "every servo must get a ceiling"
+    assert all(w[0] == TORQUE_LIMIT_REGISTER and w[3] is False for w in writes)
+    assert dict((w[1], w[2]) for w in writes)["gripper"] == 300
+    assert dict((w[1], w[2]) for w in writes)["shoulder_pan"] == 800
+    assert not any("Max_Torque" in w[0] for w in writes), "must not write the EEPROM limit"
+
+
 def test_engaging_torque_adopts_the_current_pose_first():
     """A Feetech servo waking up drives to its stored goal, not to where it is. After
     the arm has been moved by hand with torque off -- the whole reason for releasing
@@ -498,6 +561,19 @@ def test_profiling_cuts_jerk_against_plain_interpolation(studio):
 
 
 # ---------------------------------------------------------------- safeguards
+
+
+def test_no_module_here_shadows_the_standard_library():
+    """Running the package puts this directory ahead of the stdlib on sys.path, so a
+    module named after one shadows it for every library in the process too. A file
+    called profile.py did exactly that: meshcat's import chain got it instead of the
+    stdlib profiler and the 3D view died with "module 'profile' has no attribute
+    'run'" — a failure with nothing in it to suggest the cause."""
+    import sysconfig
+
+    stdlib = {p.stem for p in Path(sysconfig.get_paths()["stdlib"]).glob("*.py")}
+    ours = {p.stem for p in Path(__file__).parent.glob("*.py")}
+    assert not (ours & stdlib), f"shadows the standard library: {sorted(ours & stdlib)}"
 
 
 def test_bad_limits_are_refused_rather_than_used():

@@ -31,9 +31,16 @@ from typing import Any
 
 import numpy as np
 import runner
-from arm import NoArm, RealArm
+from arm import (
+    MIN_ARM_TORQUE_PCT,
+    MIN_GRIP_TORQUE_PCT,
+    ForceError,
+    ForceSettings,
+    NoArm,
+    RealArm,
+)
 from chain import Chain
-from profile import MotionLimits, ProfileError
+from motion import MotionLimits, ProfileError
 from state import ALL_JOINTS, ARM_JOINTS, Library, Macro, MacroStep, Pose
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -57,6 +64,7 @@ class Studio:
         table_margin: float,
         fps: float,
         limits: MotionLimits | None = None,
+        force: ForceSettings | None = None,
     ):
         self.lock = threading.RLock()
         self.library = library
@@ -66,6 +74,7 @@ class Studio:
         self.table_margin = table_margin
         self.fps = fps
         self.limits = limits or MotionLimits()
+        self.force = force or ForceSettings()
 
         try:
             self.joint_limits = chain.joint_limits()
@@ -135,6 +144,14 @@ class Studio:
                 "jerk": self.limits.jerk_deg_s3,
                 "smooth": self.limits.smooth,
             },
+            "force": {
+                "guard": self.force.guard_deg,
+                "hold": self.force.hold_deg,
+                "grip_torque": self.force.grip_torque_pct,
+                "arm_torque": self.force.arm_torque_pct,
+                "min_grip_torque": MIN_GRIP_TORQUE_PCT,
+                "min_arm_torque": MIN_ARM_TORQUE_PCT,
+            },
             "poses": {
                 name: {
                     "joints": {k: round(v, 3) for k, v in p.joints.items()},
@@ -167,6 +184,18 @@ class Studio:
         self.port = port
         self.set_q(self.arm.read())
         self.note(f"connected on {port}")
+        # Torque_Limit is RAM, so it is back to full every time the arm is powered on.
+        # Pushing it now means the configured ceiling is in force from the first move
+        # rather than from the first time someone happens to touch the setting.
+        self.push_force()
+
+    def push_force(self) -> None:
+        if not self.connected:
+            return
+        try:
+            self.arm.apply_force(self.force)
+        except Exception as exc:
+            self.note(f"could not set torque limits: {exc}", "error")
 
     def disconnect(self) -> None:
         if not self.connected:
@@ -246,7 +275,7 @@ class Studio:
     def _run_worker(self, plan: runner.Plan, target_arm: Any, live: bool) -> None:
         last_render = 0.0
         try:
-            for event in runner.execute(plan, target_arm, self.stop_flag):
+            for event in runner.execute(plan, target_arm, self.stop_flag, force=self.force):
                 with self.lock:
                     if event.q is not None:
                         self.q = np.asarray(event.q, dtype=float).copy()
@@ -383,6 +412,27 @@ def handle_command(studio: Studio, body: dict[str, Any]) -> dict[str, Any]:
                 f"motion limits: {proposed.vel_deg_s:g}°/s, {proposed.accel_deg_s2:g}°/s², "
                 f"{proposed.jerk_deg_s3:g}°/s³"
                 + ("" if proposed.smooth else " (profile off — linear)")
+            )
+
+        elif cmd == "set_force":
+            if studio.run_state["active"]:
+                raise UserError("cannot change grip or torque while a run is in progress")
+            now = studio.force
+            try:
+                proposed = ForceSettings(
+                    guard_deg=float(body.get("guard", now.guard_deg)),
+                    hold_deg=float(body.get("hold", now.hold_deg)),
+                    grip_torque_pct=float(body.get("grip_torque", now.grip_torque_pct)),
+                    arm_torque_pct=float(body.get("arm_torque", now.arm_torque_pct)),
+                )
+                proposed.validate()
+            except (TypeError, ValueError, ForceError) as exc:
+                raise UserError(str(exc)) from exc
+            studio.force = proposed
+            studio.push_force()
+            studio.note(
+                f"grip: guard {proposed.guard_deg:g}°, firmness {proposed.hold_deg:g}°, "
+                f"torque {proposed.grip_torque_pct:g}% grip / {proposed.arm_torque_pct:g}% arm"
             )
 
         elif cmd == "set_joints":

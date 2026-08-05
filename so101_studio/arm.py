@@ -21,10 +21,11 @@ honest implementation of the same interface.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
-from state import ALL_JOINTS
+from state import ALL_JOINTS, ARM_JOINTS
 
 # Below this, a commanded jaw angle and the angle actually reached count as equal.
 # Above it, the servos stalled on something. Matches so101_poses.py.
@@ -41,6 +42,52 @@ GRIP_STALL_DEG = 2.0
 # Commanding a small deliberate overshoot past where the jaws actually stopped still
 # grips, at a fraction of the current.
 GRIP_HOLD_DEG = 2.0
+
+# Torque_Limit lives at address 48, which is RAM: it resets on power-cycle and costs
+# no EEPROM wear. Max_Torque_Limit at address 16 is the EEPROM one and is left alone,
+# because a mistake there survives the reboot that would otherwise fix it.
+TORQUE_LIMIT_REGISTER = "Torque_Limit"
+TORQUE_LIMIT_FULL = 1000  # the register counts in 0.1% units
+
+# The arm joints hold the arm up. Starve them and it sags or folds under its own
+# weight, so there is a floor no setting may go under. The gripper carries nothing but
+# what it is holding, so it is allowed much lower.
+MIN_ARM_TORQUE_PCT = 25.0
+MIN_GRIP_TORQUE_PCT = 5.0
+
+
+class ForceError(Exception):
+    """A grip or torque setting that must not be applied."""
+
+
+@dataclass(frozen=True)
+class ForceSettings:
+    """How firmly the arm holds, and how readily it decides the jaws found something."""
+
+    # How far short of the commanded angle counts as stalled. Smaller is more
+    # sensitive: it calls "holding something" on a fainter obstruction, at the cost of
+    # mistaking ordinary servo lag for an object.
+    guard_deg: float = GRIP_STALL_DEG
+    # How far past the stall to keep commanding. More is a firmer squeeze.
+    hold_deg: float = GRIP_HOLD_DEG
+    grip_torque_pct: float = 100.0
+    arm_torque_pct: float = 100.0
+
+    def validate(self) -> None:
+        if not 0.1 <= self.guard_deg <= 30.0:
+            raise ForceError(f"guard must be between 0.1° and 30°, got {self.guard_deg}")
+        if not 0.0 <= self.hold_deg <= 15.0:
+            raise ForceError(f"grip firmness must be between 0° and 15°, got {self.hold_deg}")
+        if not MIN_GRIP_TORQUE_PCT <= self.grip_torque_pct <= 100.0:
+            raise ForceError(
+                f"grip torque must be between {MIN_GRIP_TORQUE_PCT:g}% and 100%, "
+                f"got {self.grip_torque_pct}"
+            )
+        if not MIN_ARM_TORQUE_PCT <= self.arm_torque_pct <= 100.0:
+            raise ForceError(
+                f"arm torque must be between {MIN_ARM_TORQUE_PCT:g}% and 100%, "
+                f"got {self.arm_torque_pct} — below that the arm cannot hold itself up"
+            )
 
 
 class ArmLink(Protocol):
@@ -59,6 +106,10 @@ class ArmLink(Protocol):
     def release_torque(self) -> None: ...
 
     def hold_torque(self) -> None: ...
+
+    def apply_force(self, force: ForceSettings) -> None:
+        """Push torque ceilings down to the servos."""
+        ...
 
     def close(self) -> None: ...
 
@@ -89,6 +140,11 @@ class NoArm:
 
     def hold_torque(self) -> None:
         self.torque = True
+
+    def apply_force(self, force: ForceSettings) -> None:
+        # A torque ceiling is a property of a servo. Pretending to honour one here
+        # would make dry runs look like they had proved something they cannot.
+        self.force = force
 
     def close(self) -> None:
         pass
@@ -137,6 +193,15 @@ class RealArm:
         self.robot.bus.enable_torque()
         self.torque = True
 
+    def apply_force(self, force: ForceSettings) -> None:
+        force.validate()
+        grip_raw = int(round(force.grip_torque_pct / 100.0 * TORQUE_LIMIT_FULL))
+        arm_raw = int(round(force.arm_torque_pct / 100.0 * TORQUE_LIMIT_FULL))
+        for joint in ARM_JOINTS:
+            # normalize=False: this register counts raw 0.1% units, not joint angles.
+            self.robot.bus.write(TORQUE_LIMIT_REGISTER, joint, arm_raw, normalize=False)
+        self.robot.bus.write(TORQUE_LIMIT_REGISTER, "gripper", grip_raw, normalize=False)
+
     def close(self) -> None:
         # Re-engage first so the arm holds where it is rather than falling as the
         # connection drops.
@@ -146,16 +211,18 @@ class RealArm:
             self.robot.disconnect()
 
 
-def grip_stalled(target_deg: float, reached_deg: float) -> bool:
+def grip_stalled(target_deg: float, reached_deg: float, guard_deg: float = GRIP_STALL_DEG) -> bool:
     """True when the jaws stopped short of the commanded angle.
 
     On a closing command that means something is held. The inverse — reaching the
     commanded angle exactly — means the jaws closed on air.
     """
-    return abs(reached_deg - target_deg) > GRIP_STALL_DEG
+    return abs(reached_deg - target_deg) > guard_deg
 
 
-def grip_hold_angle(target_deg: float, reached_deg: float) -> float:
+def grip_hold_angle(
+    target_deg: float, reached_deg: float, hold_deg: float = GRIP_HOLD_DEG
+) -> float:
     """The angle to keep commanding after the jaws stalled at `reached_deg`.
 
     Never past the angle originally asked for, so this can only ever reduce how hard
@@ -163,5 +230,5 @@ def grip_hold_angle(target_deg: float, reached_deg: float) -> float:
     give or take the overshoot.
     """
     if target_deg < reached_deg:  # closing
-        return max(target_deg, reached_deg - GRIP_HOLD_DEG)
-    return min(target_deg, reached_deg + GRIP_HOLD_DEG)
+        return max(target_deg, reached_deg - hold_deg)
+    return min(target_deg, reached_deg + hold_deg)
