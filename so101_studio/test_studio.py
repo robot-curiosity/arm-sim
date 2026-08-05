@@ -1,0 +1,321 @@
+# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for SO-101 Studio. No hardware required.
+
+    uv run pytest so101_studio/test_studio.py -v
+
+Deliberately outside tests/ so lerobot's own CI does not pick them up.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import runner  # noqa: E402
+from arm import NoArm, grip_stalled  # noqa: E402
+from chain import Chain  # noqa: E402
+from server import Studio, UserError, handle_command  # noqa: E402
+from state import Library, Macro, MacroStep, Pose  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+URDF = REPO / "SO101" / "so101_new_calib.urdf"
+PAIRS = REPO / "SO101" / "collision_pairs.json"
+POSES = REPO / "SO101" / "poses.json"
+
+needs_model = pytest.mark.skipif(
+    not URDF.exists(), reason="SO-101 URDF/meshes not present (see SO101/README.md)"
+)
+
+
+# ---------------------------------------------------------------- state
+
+
+def test_pose_requires_every_joint():
+    with pytest.raises(Exception, match="missing joints"):
+        Pose("p", {"shoulder_pan": 0.0})
+
+
+def test_poses_json_round_trips_byte_identically():
+    """The CLI scripts share this file. Rewriting it must not reformat it."""
+    if not POSES.exists():
+        pytest.skip("no poses.json")
+    original = POSES.read_text()
+    poses = {n: Pose.from_dict(n, b) for n, b in json.loads(original).items()}
+    rebuilt = json.dumps({n: p.to_dict() for n, p in sorted(poses.items())}, indent=2, sort_keys=True) + "\n"
+    assert rebuilt == original
+
+
+def test_macro_validation_names_the_step():
+    macro = Macro("m", [MacroStep("goto", pose="here"), MacroStep("goto", pose="gone")])
+    assert macro.validate({"here"}) == ["step 2: no pose named 'gone'"]
+
+
+def test_grip_value_bounds():
+    assert MacroStep("grip", value=150).validate(set()) is not None
+    assert MacroStep("grip", value=50).validate(set()) is None
+    assert MacroStep("grip", value="open").validate(set()) is None
+    assert MacroStep("grip", value="ajar").validate(set()) is not None
+
+
+def test_jaw_target_resolves_names():
+    assert MacroStep("grip", value="open").jaw_target() == 90.0
+    assert MacroStep("grip", value="close").jaw_target() == 0.0
+    assert MacroStep("grip", value=33).jaw_target() == 33.0
+
+
+def test_library_save_is_atomic(tmp_path):
+    lib = Library(tmp_path / "p.json", tmp_path / "m.json")
+    lib.poses["a"] = Pose(
+        "a",
+        dict.fromkeys(
+            ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"], 0.0
+        ),
+    )
+    lib.save_poses()
+    assert not list(tmp_path.glob("*.tmp"))
+    reloaded = Library(tmp_path / "p.json", tmp_path / "m.json")
+    reloaded.load()
+    assert "a" in reloaded.poses
+
+
+# ---------------------------------------------------------------- arm
+
+
+def test_grip_stall_detection():
+    assert grip_stalled(0.0, 8.0)  # jaws held open by an object
+    assert not grip_stalled(0.0, 0.5)  # closed on air
+    assert not grip_stalled(90.0, 89.0)
+
+
+def test_noarm_echoes_commands():
+    arm = NoArm(np.zeros(6))
+    arm.write(np.arange(6, dtype=float))
+    assert np.allclose(arm.read(), np.arange(6))
+
+
+# ---------------------------------------------------------------- runner
+
+
+@pytest.fixture(scope="module")
+def chain():
+    if not URDF.exists():
+        pytest.skip("no URDF")
+    return Chain(URDF, PAIRS if PAIRS.exists() else None)
+
+
+@pytest.fixture(scope="module")
+def poses():
+    lib = Library(POSES, Path("/nonexistent"))
+    lib.load()
+    if not lib.poses:
+        pytest.skip("no taught poses")
+    return lib.poses
+
+
+@needs_model
+def test_repeat_expands_the_plan(chain, poses):
+    name = next(iter(poses))
+    macro = Macro("m", [MacroStep("goto", pose=name, duration=1.0)], repeat=3)
+    q0 = np.array(poses[name].as_vector())
+    plan = runner.plan(macro, poses, chain, q0, fps=10)
+    assert len(plan.legs) == 3
+    assert plan.total_waypoints == 30
+
+
+@needs_model
+def test_goto_never_replays_the_recorded_jaw_angle(chain, poses):
+    """Replaying a pose's grip would drop whatever the arm is carrying."""
+    name = next(n for n, p in poses.items() if p.joints["gripper"] > 50)
+    q0 = np.array(poses[name].as_vector())
+    q0[5] = 5.0  # jaws currently clamped on something
+    plan = runner.plan(Macro("m", [MacroStep("goto", pose=name, duration=0.5)]), poses, chain, q0, fps=10)
+    assert all(abs(w[5] - 5.0) < 1e-9 for w in plan.legs[0].waypoints)
+
+
+@needs_model
+def test_preflight_aborts_before_any_motion(chain, poses):
+    folded = Pose(
+        "folded",
+        dict(
+            zip(
+                ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"],
+                [0, -100, 150, 100, 0, 50],
+                strict=True,
+            )
+        ),
+    )
+    library = {**poses, "folded": folded}
+    first = next(iter(poses))
+    macro = Macro(
+        "m",
+        [
+            MacroStep("goto", pose=first, duration=0.5),
+            MacroStep("goto", pose="folded", duration=0.5),
+        ],
+    )
+    q0 = np.array(poses[first].as_vector())
+    arm = NoArm(q0)
+    with pytest.raises(runner.PreflightError):
+        runner.plan(macro, library, chain, q0, fps=10)
+    assert np.allclose(arm.read(), q0), "planning must not command the arm"
+
+
+@needs_model
+def test_stop_if_empty_distinguishes_held_from_empty(chain, poses):
+    class FakeArm(NoArm):
+        is_simulated = False
+
+        def __init__(self, q, stall_at=None):
+            super().__init__(q)
+            self.stall_at = stall_at
+
+        def write(self, q):
+            q = np.asarray(q, dtype=float).copy()
+            if self.stall_at is not None:
+                q[5] = max(q[5], self.stall_at)
+            self._q = q
+
+    q0 = np.array(poses[next(iter(poses))].as_vector())
+    macro = Macro("m", [MacroStep("grip", value="close", duration=0.1, stop_if_empty=True)])
+    plan = runner.plan(macro, poses, chain, q0, fps=10)
+
+    held = [e.kind for e in runner.execute(plan, FakeArm(q0, 8.0), time_scale=100)]
+    assert "aborted" not in held and "done" in held
+
+    empty = [e.kind for e in runner.execute(plan, FakeArm(q0, None), time_scale=100)]
+    assert "aborted" in empty and "done" not in empty
+
+
+@needs_model
+def test_dry_run_skips_the_grab_check_rather_than_passing_it(chain, poses):
+    q0 = np.array(poses[next(iter(poses))].as_vector())
+    macro = Macro("m", [MacroStep("grip", value="close", duration=0.1, stop_if_empty=True)])
+    plan = runner.plan(macro, poses, chain, q0, fps=10)
+    notes = [e.message for e in runner.execute(plan, NoArm(q0), time_scale=100) if e.kind == "note"]
+    assert any("needs hardware" in n for n in notes)
+
+
+@needs_model
+def test_stop_flag_halts_mid_run(chain, poses):
+    names = list(poses)
+    macro = Macro("m", [MacroStep("goto", pose=n, duration=1.0) for n in names], repeat=5)
+    q0 = np.array(poses[names[0]].as_vector())
+    plan = runner.plan(macro, poses, chain, q0, fps=30)
+    stop = threading.Event()
+    kinds = []
+    for i, event in enumerate(runner.execute(plan, NoArm(q0), stop, time_scale=100)):
+        kinds.append(event.kind)
+        if i == 20:
+            stop.set()
+    assert kinds[-1] == "aborted"
+    assert len(kinds) < plan.total_waypoints
+
+
+# ---------------------------------------------------------------- studio
+
+
+@pytest.fixture
+def studio(chain, tmp_path):
+    lib = Library(POSES, tmp_path / "macros.json")
+    lib.load()
+    return Studio(lib, chain, viewer=None, table_z=None, table_margin=0.02, fps=30.0)
+
+
+@needs_model
+def test_live_run_refused_without_an_arm(studio):
+    handle_command(
+        studio,
+        {
+            "cmd": "save_macro",
+            "name": "m",
+            "repeat": 1,
+            "steps": [{"kind": "wait", "seconds": 0.1}],
+        },
+    )
+    with pytest.raises(UserError, match="needs a connected arm"):
+        handle_command(studio, {"cmd": "run", "macro": "m", "live": True})
+
+
+@needs_model
+def test_deleting_a_pose_used_by_a_macro_is_refused(studio):
+    name = next(iter(studio.library.poses))
+    handle_command(
+        studio,
+        {
+            "cmd": "save_macro",
+            "name": "m",
+            "repeat": 1,
+            "steps": [{"kind": "goto", "pose": name, "duration": 1.0}],
+        },
+    )
+    with pytest.raises(UserError, match="is used by macro"):
+        handle_command(studio, {"cmd": "delete_pose", "name": name})
+    assert name in studio.library.poses
+
+
+def test_hidden_elements_stay_hidden():
+    """Regression: `#livebanner {display:flex}` beat the UA's `[hidden]{display:none}`,
+    so the LIVE RUN warning showed permanently. A banner that is always on teaches
+    you to ignore it, which is worse than having none."""
+    css = (Path(__file__).parent / "static" / "style.css").read_text()
+    assert "[hidden] { display: none !important; }" in css
+
+    # Anything that sets `display` needs that override to be hideable at all.
+    html = (Path(__file__).parent / "static" / "index.html").read_text()
+    for element_id in ("livebanner", "no3d", "stopbtn", "progresswrap", "toast"):
+        assert f'id="{element_id}"' in html
+
+
+@needs_model
+def test_watchdog_halts_a_live_run_when_the_browser_goes_quiet(studio):
+    """A closed tab must not leave a macro running against unwatched hardware."""
+    studio.arm = NoArm(studio.q)
+    studio.arm.is_simulated = False  # pretend it is real so the run counts as live
+    studio.connected = True
+
+    names = list(studio.library.poses)
+    handle_command(
+        studio,
+        {
+            "cmd": "save_macro",
+            "name": "long",
+            "repeat": 3,
+            "steps": [{"kind": "goto", "pose": n, "duration": 3.0} for n in names],
+        },
+    )
+    handle_command(studio, {"cmd": "run", "macro": "long", "live": True})
+    assert studio.run_state["active"]
+
+    # Browser stops polling: last_poll stops advancing.
+    studio.last_poll = time.monotonic() - 5.0
+
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        studio.tick()
+        if not studio.run_state["active"]:
+            break
+        time.sleep(0.05)
+
+    assert not studio.run_state["active"], "watchdog failed to halt the live run"
+    assert any("silent" in e["message"] for e in studio.log)

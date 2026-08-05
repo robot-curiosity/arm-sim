@@ -1,0 +1,26 @@
+[project]
+name = "arm-sim"
+version = "0.1.0"
+description = "Pose teaching, macros, and a virtual arm for the SO-101"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "lerobot[feetech,placo-dep]>=0.5.2",
+    # Renders the arm in the browser. Pulled in via pinocchio, which arrives with
+    # placo, but named here because the studio imports it directly.
+    "meshcat>=0.3.0,<0.4.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.9"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["so101_studio"]

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SO-101 Studio</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header id="topbar">
+  <h1>SO-101 <span>Studio</span></h1>
+
+  <div id="livebanner" hidden>LIVE RUN — ARM IS MOVING</div>
+
+  <div class="conn">
+    <span id="armdot" class="dot"></span>
+    <span id="armlabel">not connected</span>
+    <input id="portinput" type="text" placeholder="/dev/cu.usbmodem…" spellcheck="false">
+    <button id="connectbtn" class="btn">Connect</button>
+    <button id="torquebtn" class="btn ghost" disabled>Release torque</button>
+    <label class="toggle" title="Virtual arm follows the real one as you move it by hand">
+      <input id="mirrorbox" type="checkbox" disabled> mirror
+    </label>
+  </div>
+</header>
+
+<main>
+  <aside id="sidebar">
+
+    <section class="panel">
+      <h2>Poses <span class="count" id="posecount"></span></h2>
+      <ul id="poselist" class="list"></ul>
+      <div class="row">
+        <input id="posename" type="text" placeholder="new pose name" spellcheck="false">
+        <button id="recordbtn" class="btn primary">Record</button>
+      </div>
+      <p class="hint" id="recordhint">Captures the virtual arm.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Joints</h2>
+      <div id="sliders"></div>
+      <p class="hint">Moving a slider poses the virtual arm only. It never commands hardware.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Macro</h2>
+      <div class="row">
+        <select id="macroselect"></select>
+        <button id="newmacrobtn" class="btn ghost" title="New macro">+</button>
+        <button id="delmacrobtn" class="btn ghost danger" title="Delete macro">−</button>
+      </div>
+
+      <ol id="steplist" class="steps"></ol>
+
+      <div class="row addrow">
+        <button class="btn ghost" data-add="goto">+ goto</button>
+        <button class="btn ghost" data-add="grip">+ grip</button>
+        <button class="btn ghost" data-add="wait">+ wait</button>
+      </div>
+
+      <div class="row">
+        <label class="repeat">repeat ×
+          <input id="repeatinput" type="number" min="1" max="1000" value="1">
+        </label>
+        <button id="savemacrobtn" class="btn">Save</button>
+      </div>
+
+      <div class="runrow">
+        <button id="dryrunbtn" class="btn primary wide">▶ Dry run</button>
+        <button id="liverunbtn" class="btn danger wide" disabled>▶ Run on arm</button>
+      </div>
+      <button id="stopbtn" class="btn stop wide" hidden>■ STOP</button>
+      <div id="progresswrap" hidden><div id="progressbar"></div></div>
+    </section>
+
+  </aside>
+
+  <section id="stage">
+    <iframe id="viewer" title="3D arm"></iframe>
+    <div id="no3d" class="no3d" hidden>3D view unavailable — readouts still live.</div>
+
+    <div id="readouts">
+      <div class="readout"><label>x</label><b id="rx">—</b></div>
+      <div class="readout"><label>y</label><b id="ry">—</b></div>
+      <div class="readout"><label>z</label><b id="rz">—</b></div>
+      <div class="readout"><label>clearance</label><b id="rclear">—</b></div>
+    </div>
+
+    <div id="logwrap">
+      <div id="log"></div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

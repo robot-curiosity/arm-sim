@@ -1,0 +1,270 @@
+# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Planning and execution of SO-101 macros.
+
+Two phases, deliberately separated:
+
+  plan()     turns a macro into every joint configuration it will ever command, and
+             validates all of them. Touches no hardware.
+  execute()  replays that plan in real time against an ArmLink.
+
+Nothing moves until planning has succeeded for the entire macro, so a fault in the
+last step of the last repeat stops the first step from ever being sent. This is the
+same abort-and-move-nothing rule the CLI scripts use, and the reason planning is not
+allowed to be lazy.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import numpy as np
+from arm import ArmLink, grip_stalled
+from chain import Chain
+from state import ARM_JOINTS, Macro, Pose
+
+N_ARM = len(ARM_JOINTS)
+JAW = N_ARM  # index of the gripper in a joint vector
+
+
+class PreflightError(Exception):
+    """The macro cannot be run. Carries the step it failed on."""
+
+    def __init__(self, message: str, step_index: int = -1, iteration: int = 0):
+        super().__init__(message)
+        self.message = message
+        self.step_index = step_index
+        self.iteration = iteration
+
+
+@dataclass
+class Leg:
+    """One executable segment of a plan."""
+
+    step_index: int  # index into macro.steps
+    iteration: int  # which repeat, 0-based
+    kind: str
+    label: str
+    waypoints: list[np.ndarray] = field(default_factory=list)
+    seconds: float = 0.0  # wait only
+    jaw_target: float | None = None  # grip only
+    stop_if_empty: bool = False
+
+
+@dataclass
+class Plan:
+    legs: list[Leg]
+    q_start: np.ndarray
+    tolerated: set[tuple[str, str]]
+    fps: float = 30.0
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def total_waypoints(self) -> int:
+        return sum(len(leg.waypoints) for leg in self.legs)
+
+    @property
+    def duration_s(self) -> float:
+        moving = self.total_waypoints / max(1e-9, self.fps)
+        waiting = sum(leg.seconds for leg in self.legs if leg.kind == "wait")
+        return moving + waiting
+
+
+@dataclass
+class RunEvent:
+    kind: str  # step_start | progress | step_done | note | done | aborted
+    message: str = ""
+    step_index: int = -1
+    iteration: int = 0
+    q: np.ndarray | None = None
+    fraction: float = 0.0
+
+
+def plan(
+    macro: Macro,
+    poses: dict[str, Pose],
+    chain: Chain,
+    q_start: np.ndarray,
+    fps: float = 30.0,
+    check_self_collision: bool = True,
+    table_z: float | None = None,
+    table_margin: float = 0.02,
+) -> Plan:
+    """Expand a macro into validated waypoints. Raises PreflightError if any
+    configuration along the way is unsafe."""
+    problems = macro.validate(set(poses))
+    if problems:
+        raise PreflightError("; ".join(problems))
+
+    q_start = np.asarray(q_start, dtype=float).copy()
+
+    # A parked arm rests links against each other by design. Contacts already present
+    # before anything moves are tolerated; only new ones abort. Without this, a folded
+    # arm can never begin a macro.
+    tolerated = chain.collisions(q_start[:N_ARM]) if check_self_collision else set()
+
+    legs: list[Leg] = []
+    warnings: list[str] = []
+    q = q_start.copy()
+
+    for iteration in range(macro.repeat):
+        for step_index, step in enumerate(macro.steps):
+            if step.kind == "wait":
+                legs.append(Leg(step_index, iteration, "wait", step.describe(), seconds=step.seconds))
+                continue
+
+            if step.kind == "goto":
+                target = np.array(poses[step.pose].as_vector(), dtype=float)
+                # The jaws hold whatever they are currently doing. Replaying the jaw
+                # angle recorded with the pose would drop a carried object the moment
+                # a leg starts.
+                target[JAW] = q[JAW]
+                duration = step.duration
+                jaw_target = None
+            else:  # grip
+                target = q.copy()
+                target[JAW] = step.jaw_target()
+                duration = step.duration
+                jaw_target = target[JAW]
+
+            n_steps = max(1, int(round(duration * fps)))
+            waypoints = []
+            for i in range(1, n_steps + 1):
+                alpha = i / n_steps
+                q_i = (1.0 - alpha) * q + alpha * target
+
+                if check_self_collision:
+                    new = chain.collisions(q_i[:N_ARM]) - tolerated
+                    if new:
+                        names = ", ".join(f"{a}/{b}" for a, b in sorted(new)[:3])
+                        raise PreflightError(
+                            f"self-collision {int(alpha * 100)}% through '{step.describe()}': {names}",
+                            step_index,
+                            iteration,
+                        )
+
+                if table_z is not None:
+                    below = chain.below_table(q_i[:N_ARM], table_z, table_margin)
+                    if below is not None:
+                        raise PreflightError(
+                            f"{int(alpha * 100)}% through '{step.describe()}': {below}",
+                            step_index,
+                            iteration,
+                        )
+
+                waypoints.append(q_i)
+
+            legs.append(
+                Leg(
+                    step_index,
+                    iteration,
+                    step.kind,
+                    step.describe(),
+                    waypoints=waypoints,
+                    jaw_target=jaw_target,
+                    stop_if_empty=step.stop_if_empty,
+                )
+            )
+            q = target.copy()
+
+    return Plan(legs=legs, q_start=q_start, tolerated=tolerated, warnings=warnings, fps=fps)
+
+
+def execute(
+    plan_: Plan,
+    arm: ArmLink,
+    stop: threading.Event | None = None,
+    time_scale: float = 1.0,
+) -> Iterator[RunEvent]:
+    """Replay a plan in real time. Yields events for the UI to display.
+
+    `stop` is checked between every waypoint, so a halt takes at most one tick.
+    """
+    stop = stop or threading.Event()
+    dt = 1.0 / (plan_.fps * max(0.01, time_scale))
+    done_waypoints = 0
+    total = max(1, plan_.total_waypoints)
+
+    for leg in plan_.legs:
+        if stop.is_set():
+            yield RunEvent("aborted", "stopped", leg.step_index, leg.iteration)
+            return
+
+        yield RunEvent("step_start", leg.label, leg.step_index, leg.iteration)
+
+        if leg.kind == "wait":
+            deadline = time.perf_counter() + leg.seconds / max(0.01, time_scale)
+            while time.perf_counter() < deadline:
+                if stop.is_set():
+                    yield RunEvent("aborted", "stopped", leg.step_index, leg.iteration)
+                    return
+                time.sleep(min(0.02, max(0.0, deadline - time.perf_counter())))
+            yield RunEvent("step_done", leg.label, leg.step_index, leg.iteration, arm.read())
+            continue
+
+        for q_i in leg.waypoints:
+            if stop.is_set():
+                yield RunEvent("aborted", "stopped", leg.step_index, leg.iteration)
+                return
+            t0 = time.perf_counter()
+            arm.write(q_i)
+            done_waypoints += 1
+            yield RunEvent(
+                "progress",
+                "",
+                leg.step_index,
+                leg.iteration,
+                q_i,
+                fraction=done_waypoints / total,
+            )
+            time.sleep(max(0.0, dt - (time.perf_counter() - t0)))
+
+        reached = arm.read()
+
+        if leg.kind == "grip" and leg.jaw_target is not None:
+            if arm.is_simulated:
+                if leg.stop_if_empty:
+                    # There is no stall signal without servos pushing against a real
+                    # object. Saying so beats silently passing the check.
+                    yield RunEvent(
+                        "note",
+                        "grab check skipped — needs hardware",
+                        leg.step_index,
+                        leg.iteration,
+                    )
+            else:
+                holding = grip_stalled(leg.jaw_target, float(reached[JAW]))
+                if holding:
+                    yield RunEvent(
+                        "note",
+                        f"jaws stopped at {reached[JAW]:.1f}° — holding something",
+                        leg.step_index,
+                        leg.iteration,
+                    )
+                elif leg.stop_if_empty:
+                    yield RunEvent(
+                        "aborted",
+                        f"jaws closed to {reached[JAW]:.1f}° — nothing there",
+                        leg.step_index,
+                        leg.iteration,
+                    )
+                    return
+
+        yield RunEvent("step_done", leg.label, leg.step_index, leg.iteration, reached)
+
+    yield RunEvent("done", "macro finished", q=arm.read(), fraction=1.0)

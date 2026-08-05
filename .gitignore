@@ -1,0 +1,11 @@
+# Upstream model files, fetched by scripts/fetch_model.sh
+SO101/assets/
+SO101/*.urdf
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+uv.lock
+.DS_Store

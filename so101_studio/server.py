@@ -1,0 +1,554 @@
+# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Application state and the HTTP surface the browser talks to.
+
+Deliberately the standard library only: `ThreadingHTTPServer` with a state endpoint
+the page polls and a command endpoint it posts to. A control app at 10 Hz does not
+need websockets, and not needing them means not needing a dependency.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import runner
+from arm import NoArm, RealArm
+from chain import Chain
+from state import ALL_JOINTS, ARM_JOINTS, Library, Macro, MacroStep, Pose
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+# How long the browser can go silent before a live run is halted. Long enough to
+# survive a slow poll, short enough that a closed tab does not leave the arm running.
+WATCHDOG_S = 2.0
+
+MAX_LOG = 200
+
+
+class Studio:
+    """Everything the app knows, guarded by one lock."""
+
+    def __init__(
+        self,
+        library: Library,
+        chain: Chain,
+        viewer: Any | None,
+        table_z: float | None,
+        table_margin: float,
+        fps: float,
+    ):
+        self.lock = threading.RLock()
+        self.library = library
+        self.chain = chain
+        self.viewer = viewer
+        self.table_z = table_z
+        self.table_margin = table_margin
+        self.fps = fps
+
+        try:
+            self.joint_limits = chain.joint_limits()
+        except Exception:
+            self.joint_limits = dict.fromkeys(ALL_JOINTS, (-180.0, 180.0))
+
+        self.arm: Any = NoArm()
+        self.connected = False
+        self.port = ""
+        self.connect_error = ""
+        self.mirror = False
+
+        start = library.poses.get("home")
+        self.q = np.array(start.as_vector()) if start else np.zeros(len(ALL_JOINTS))
+
+        self.run_thread: threading.Thread | None = None
+        self.stop_flag = threading.Event()
+        self.run_state: dict[str, Any] = _idle_run_state()
+        self.log: list[dict[str, str]] = []
+        self.last_poll = time.monotonic()
+
+        self._render(force=True)
+
+    # ---------- helpers ----------
+
+    def note(self, message: str, level: str = "info") -> None:
+        self.log.append({"t": time.strftime("%H:%M:%S"), "level": level, "message": message})
+        del self.log[:-MAX_LOG]
+
+    def _render(self, force: bool = False) -> None:
+        if self.viewer is None:
+            return
+        try:
+            self.viewer.display(self.q, self.chain.ee_xyz(self.q[: len(ARM_JOINTS)]))
+        except Exception as exc:  # a dead viewer must not take the app down
+            if force:
+                self.note(f"viewer: {exc}", "warn")
+
+    def set_q(self, q: np.ndarray) -> None:
+        self.q = np.asarray(q, dtype=float).copy()
+        self._render()
+
+    def snapshot(self) -> dict[str, Any]:
+        q_arm = self.q[: len(ARM_JOINTS)]
+        try:
+            xyz = self.chain.ee_xyz(q_arm).tolist()
+            clearance = self.chain.clearance_mm(q_arm)
+        except Exception:
+            xyz, clearance = [0.0, 0.0, 0.0], None
+
+        return {
+            "joints": {j: round(float(v), 3) for j, v in zip(ALL_JOINTS, self.q, strict=True)},
+            "q": [round(float(v), 3) for v in self.q],
+            "ee_xyz_m": [round(v, 5) for v in xyz],
+            "clearance_mm": None if clearance is None else round(clearance, 1),
+            "connected": self.connected,
+            "port": self.port,
+            "connect_error": self.connect_error,
+            "torque": bool(getattr(self.arm, "torque", True)),
+            "mirror": self.mirror,
+            "table_z": self.table_z,
+            "joint_names": list(ALL_JOINTS),
+            "joint_limits": {j: list(v) for j, v in self.joint_limits.items()},
+            "poses": {
+                name: {
+                    "joints": {k: round(v, 3) for k, v in p.joints.items()},
+                    "ee_xyz_m": p.ee_xyz_m,
+                    "clearance_mm": p.clearance_mm,
+                    "recorded_at": p.recorded_at,
+                }
+                for name, p in sorted(self.library.poses.items())
+            },
+            "macros": {name: m.to_dict() for name, m in sorted(self.library.macros.items())},
+            "run": dict(self.run_state),
+            "log": self.log[-40:],
+        }
+
+    # ---------- hardware ----------
+
+    def connect(self, port: str, arm_id: str | None) -> None:
+        if self.connected:
+            raise UserError("already connected")
+        self.connect_error = ""
+        try:
+            self.arm = RealArm(port, arm_id)
+        except Exception as exc:
+            # Staying up unplugged is the whole point — surface it, do not crash.
+            self.arm = NoArm(self.q)
+            self.connect_error = str(exc)
+            self.note(f"connect failed: {exc}", "error")
+            raise UserError(f"could not connect: {exc}") from exc
+        self.connected = True
+        self.port = port
+        self.set_q(self.arm.read())
+        self.note(f"connected on {port}")
+
+    def disconnect(self) -> None:
+        if not self.connected:
+            return
+        self.stop_run()
+        try:
+            self.arm.close()
+        finally:
+            self.arm = NoArm(self.q)
+            self.connected = False
+            self.mirror = False
+            self.note("disconnected — arm left holding position")
+
+    # ---------- running ----------
+
+    def start_run(self, macro_name: str, live: bool, time_scale: float) -> None:
+        if self.run_state["active"]:
+            raise UserError("a run is already in progress")
+        macro = self.library.macros.get(macro_name)
+        if macro is None:
+            raise UserError(f"no macro named '{macro_name}'")
+        if live and not self.connected:
+            raise UserError("live run needs a connected arm")
+
+        # Live runs plan from where the servos actually are; dry runs from the
+        # virtual arm. Planning a live run from the sim would validate a path the
+        # arm is not on.
+        q_start = self.arm.read() if live else self.q.copy()
+
+        try:
+            plan = runner.plan(
+                macro,
+                self.library.poses,
+                self.chain,
+                q_start,
+                fps=self.fps,
+                table_z=self.table_z,
+                table_margin=self.table_margin,
+            )
+        except runner.PreflightError as exc:
+            self.run_state = _idle_run_state()
+            self.run_state["error"] = exc.message
+            self.run_state["error_step"] = exc.step_index
+            self.note(f"macro '{macro_name}' blocked: {exc.message}", "error")
+            raise UserError(exc.message) from exc
+
+        target_arm = self.arm if live else NoArm(q_start)
+        self.stop_flag = threading.Event()
+        self.run_state = {
+            "active": True,
+            "live": live,
+            "macro": macro_name,
+            "step_index": -1,
+            "iteration": 0,
+            "repeat": macro.repeat,
+            "fraction": 0.0,
+            "error": "",
+            "error_step": -1,
+            "status": "running",
+        }
+        self.last_poll = time.monotonic()
+        self.note(
+            f"{'LIVE' if live else 'dry'} run of '{macro_name}' — "
+            f"{plan.total_waypoints} waypoints, ~{plan.duration_s:.1f}s"
+        )
+
+        self.run_thread = threading.Thread(
+            target=self._run_worker, args=(plan, target_arm, live), daemon=True
+        )
+        self.run_thread.start()
+
+    def _run_worker(self, plan: runner.Plan, target_arm: Any, live: bool) -> None:
+        last_render = 0.0
+        try:
+            for event in runner.execute(plan, target_arm, self.stop_flag):
+                with self.lock:
+                    if event.q is not None:
+                        self.q = np.asarray(event.q, dtype=float).copy()
+                    if event.kind == "progress":
+                        self.run_state["fraction"] = event.fraction
+                        self.run_state["step_index"] = event.step_index
+                        self.run_state["iteration"] = event.iteration
+                    elif event.kind == "step_start":
+                        self.run_state["step_index"] = event.step_index
+                        self.run_state["iteration"] = event.iteration
+                    elif event.kind == "note":
+                        self.note(event.message, "warn")
+                    elif event.kind == "aborted":
+                        self.run_state["status"] = "aborted"
+                        self.run_state["error"] = event.message
+                        self.note(f"run aborted: {event.message}", "error")
+                    elif event.kind == "done":
+                        self.run_state["status"] = "done"
+                        self.run_state["fraction"] = 1.0
+                        self.note("run finished")
+
+                # Throttled so meshcat is not asked to redraw faster than it can.
+                now = time.perf_counter()
+                if event.q is not None and now - last_render > 1 / 30:
+                    last_render = now
+                    with self.lock:
+                        self._render()
+        except Exception as exc:
+            with self.lock:
+                self.run_state["status"] = "aborted"
+                self.run_state["error"] = str(exc)
+                self.note(f"run failed: {exc}", "error")
+        finally:
+            with self.lock:
+                self.run_state["active"] = False
+                if live:
+                    self.q = np.asarray(self.arm.read(), dtype=float).copy()
+                self._render()
+
+    def stop_run(self) -> None:
+        self.stop_flag.set()
+        thread = self.run_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+
+    # ---------- background ----------
+
+    def tick(self) -> None:
+        """Mirror the real arm and enforce the watchdog. Called from a daemon thread."""
+        with self.lock:
+            running_live = self.run_state["active"] and self.run_state["live"]
+            silent_for = time.monotonic() - self.last_poll
+            should_mirror = self.mirror and self.connected and not self.run_state["active"]
+
+        if running_live and silent_for > WATCHDOG_S:
+            with self.lock:
+                self.note(f"browser silent {silent_for:.1f}s — halting live run", "error")
+            self.stop_run()
+            return
+
+        if should_mirror:
+            try:
+                q = self.arm.read()
+            except Exception as exc:
+                with self.lock:
+                    self.mirror = False
+                    self.note(f"mirror stopped: {exc}", "error")
+                return
+            with self.lock:
+                self.set_q(q)
+
+
+class UserError(Exception):
+    """Something the user did wrong. Returned as 400 with the message shown in the UI."""
+
+
+def _idle_run_state() -> dict[str, Any]:
+    return {
+        "active": False,
+        "live": False,
+        "macro": "",
+        "step_index": -1,
+        "iteration": 0,
+        "repeat": 1,
+        "fraction": 0.0,
+        "error": "",
+        "error_step": -1,
+        "status": "idle",
+    }
+
+
+# ---------------------------------------------------------------- commands
+
+
+def handle_command(studio: Studio, body: dict[str, Any]) -> dict[str, Any]:
+    cmd = body.get("cmd", "")
+
+    with studio.lock:
+        if cmd == "connect":
+            studio.connect(body.get("port", "").strip(), body.get("id") or None)
+
+        elif cmd == "disconnect":
+            studio.disconnect()
+
+        elif cmd == "torque":
+            on = bool(body.get("on"))
+            studio.arm.hold_torque() if on else studio.arm.release_torque()
+            studio.note("torque engaged" if on else "torque released — support the arm")
+
+        elif cmd == "mirror":
+            studio.mirror = bool(body.get("on"))
+            if studio.mirror and not studio.connected:
+                studio.mirror = False
+                raise UserError("mirroring needs a connected arm")
+
+        elif cmd == "set_joints":
+            values = body.get("values")
+            if not isinstance(values, list) or len(values) != len(ALL_JOINTS):
+                raise UserError(f"set_joints needs {len(ALL_JOINTS)} values")
+            if studio.run_state["active"]:
+                raise UserError("cannot jog while a run is in progress")
+            studio.mirror = False
+            studio.set_q(np.array([float(v) for v in values]))
+
+        elif cmd == "preview_pose":
+            pose = _require_pose(studio, body.get("name", ""))
+            if studio.run_state["active"]:
+                raise UserError("cannot preview while a run is in progress")
+            studio.mirror = False
+            studio.set_q(np.array(pose.as_vector()))
+
+        elif cmd == "record_pose":
+            name = (body.get("name") or "").strip()
+            if not name:
+                raise UserError("a pose needs a name")
+            # From the servos when plugged in, from the virtual arm otherwise. This is
+            # the one command whose meaning genuinely depends on hardware.
+            q = studio.arm.read() if studio.connected else studio.q.copy()
+            q_arm = q[: len(ARM_JOINTS)]
+            transform = studio.chain.fk(q_arm)
+            studio.library.poses[name] = Pose(
+                name=name,
+                joints=dict(zip(ALL_JOINTS, [float(v) for v in q], strict=True)),
+                ee_xyz_m=[round(float(v), 5) for v in transform[:3, 3]],
+                ee_rotation=[[round(float(v), 6) for v in row] for row in transform[:3, :3]],
+                clearance_mm=(
+                    None
+                    if studio.chain.clearance_mm(q_arm) is None
+                    else round(studio.chain.clearance_mm(q_arm), 1)
+                ),
+            )
+            studio.library.save_poses()
+            source = "arm" if studio.connected else "virtual arm"
+            studio.note(f"recorded pose '{name}' from the {source}")
+
+        elif cmd == "delete_pose":
+            name = body.get("name", "")
+            _require_pose(studio, name)
+            used_by = [
+                m.name
+                for m in studio.library.macros.values()
+                if any(s.kind == "goto" and s.pose == name for s in m.steps)
+            ]
+            if used_by and not body.get("force"):
+                raise UserError(f"'{name}' is used by macro(s): {', '.join(used_by)}")
+            del studio.library.poses[name]
+            studio.library.save_poses()
+            studio.note(f"deleted pose '{name}'")
+
+        elif cmd == "save_macro":
+            name = (body.get("name") or "").strip()
+            if not name:
+                raise UserError("a macro needs a name")
+            macro = Macro(
+                name=name,
+                repeat=int(body.get("repeat", 1)),
+                steps=[MacroStep.from_dict(s) for s in body.get("steps", [])],
+            )
+            problems = macro.validate(studio.library.pose_names())
+            if problems:
+                raise UserError("; ".join(problems))
+            studio.library.macros[name] = macro
+            studio.library.save_macros()
+            studio.note(f"saved macro '{name}' ({len(macro.steps)} steps ×{macro.repeat})")
+
+        elif cmd == "delete_macro":
+            name = body.get("name", "")
+            if name not in studio.library.macros:
+                raise UserError(f"no macro named '{name}'")
+            del studio.library.macros[name]
+            studio.library.save_macros()
+            studio.note(f"deleted macro '{name}'")
+
+        elif cmd == "run":
+            studio.start_run(
+                body.get("macro", ""),
+                bool(body.get("live")),
+                float(body.get("time_scale", 1.0)),
+            )
+
+        elif cmd == "stop":
+            pass  # handled outside the lock, below
+
+        else:
+            raise UserError(f"unknown command '{cmd}'")
+
+    # stop_run joins the worker thread, which needs the lock to finish its last event.
+    if cmd == "stop":
+        studio.stop_run()
+        with studio.lock:
+            studio.note("stopped by user", "warn")
+
+    with studio.lock:
+        return studio.snapshot()
+
+
+def _require_pose(studio: Studio, name: str) -> Pose:
+    pose = studio.library.poses.get(name)
+    if pose is None:
+        raise UserError(f"no pose named '{name}'")
+    return pose
+
+
+# ---------------------------------------------------------------- http
+
+
+def make_handler(studio: Studio, meshcat_url: str):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # 10 Hz of access logs helps nobody
+            pass
+
+        def _send(self, code: int, payload: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _json(self, code: int, obj: Any) -> None:
+            self._send(code, json.dumps(obj).encode(), "application/json")
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split("?", 1)[0]
+
+            if path == "/state":
+                with studio.lock:
+                    studio.last_poll = time.monotonic()
+                    snap = studio.snapshot()
+                snap["meshcat_url"] = meshcat_url
+                self._json(200, snap)
+                return
+
+            name = "index.html" if path == "/" else path.lstrip("/")
+            target = (STATIC_DIR / name).resolve()
+            if not target.is_file() or STATIC_DIR.resolve() not in target.parents:
+                self._send(404, b"not found", "text/plain")
+                return
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self._send(200, target.read_bytes(), ctype)
+
+        def do_POST(self):  # noqa: N802
+            if self.path.split("?", 1)[0] != "/command":
+                self._send(404, b"not found", "text/plain")
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except json.JSONDecodeError as exc:
+                self._json(400, {"error": f"bad JSON: {exc}"})
+                return
+
+            try:
+                snap = handle_command(studio, body)
+            except UserError as exc:
+                with studio.lock:
+                    snap = studio.snapshot()
+                snap["error"] = str(exc)
+                self._json(400, snap)
+                return
+            except Exception as exc:
+                with studio.lock:
+                    studio.note(f"internal error: {exc}", "error")
+                    snap = studio.snapshot()
+                snap["error"] = f"internal error: {exc}"
+                self._json(500, snap)
+                return
+
+            snap["meshcat_url"] = meshcat_url
+            self._json(200, snap)
+
+    return Handler
+
+
+def serve(studio: Studio, meshcat_url: str, host: str, port: int) -> ThreadingHTTPServer:
+    httpd = ThreadingHTTPServer((host, port), make_handler(studio, meshcat_url))
+    httpd.daemon_threads = True
+
+    def background():
+        # This thread runs the watchdog, so it must outlive any single failure --
+        # but a swallowed exception here would hide the watchdog silently dying.
+        # Report it, and only repeat the message when the fault changes.
+        last_fault = ""
+        while True:
+            try:
+                studio.tick()
+                last_fault = ""
+            except Exception as exc:
+                fault = f"{type(exc).__name__}: {exc}"
+                if fault != last_fault:
+                    last_fault = fault
+                    with studio.lock:
+                        studio.note(f"background tick failed: {fault}", "error")
+            time.sleep(0.05)
+
+    threading.Thread(target=background, daemon=True).start()
+    return httpd

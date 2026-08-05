@@ -1,0 +1,42 @@
+{
+  "pick_and_place": {
+    "repeat": 2,
+    "steps": [
+      {
+        "duration": 1.5,
+        "kind": "goto",
+        "pose": "grab"
+      },
+      {
+        "duration": 1.0,
+        "kind": "grip",
+        "stop_if_empty": true,
+        "value": "close"
+      },
+      {
+        "kind": "wait",
+        "seconds": 0.3
+      },
+      {
+        "duration": 2.0,
+        "kind": "goto",
+        "pose": "mid"
+      },
+      {
+        "duration": 2.0,
+        "kind": "goto",
+        "pose": "drop"
+      },
+      {
+        "duration": 1.0,
+        "kind": "grip",
+        "value": "open"
+      },
+      {
+        "duration": 2.0,
+        "kind": "goto",
+        "pose": "home"
+      }
+    ]
+  }
+}
