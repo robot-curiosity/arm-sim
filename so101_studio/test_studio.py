@@ -337,6 +337,74 @@ def test_a_stalled_grip_stops_straining_against_the_object(studio):
     assert arm.jaw_commands[-1] > blocked_at - 3.0
 
 
+@needs_model
+def test_the_grab_guard_never_aborts_on_an_opening_grip(studio):
+    """Regression: the guard fired whenever a grip reached its angle, including an
+    open. Reaching the open angle is the success case, so a macro that did exactly
+    what it was told aborted with 'jaws closed ... nothing there' while the jaws
+    were plainly open."""
+    poses = studio.library.poses
+    q0 = np.array(poses[next(iter(poses))].as_vector(), dtype=float)
+    q0[runner.JAW] = 0.0  # start closed, so "open" really does open
+    macro = Macro("handshake", [MacroStep("grip", value="open", duration=0.2, stop_if_empty=True)])
+
+    arm = StallingArm(q0, blocked_at=0.0)  # jaws free to open all the way
+    arm.is_simulated = False
+    events = list(runner.execute(runner.plan(macro, poses, studio.chain, q0, fps=10.0), arm))
+
+    assert not [e for e in events if e.kind == "aborted"], [e.message for e in events]
+    assert any("opens the jaws" in e.message for e in events if e.kind == "note")
+    assert events[-1].kind == "done"
+
+
+@needs_model
+def test_a_stalled_open_still_eases_off(studio):
+    """Jaws that cannot quite reach their open angle strain exactly as hard as jaws
+    holding an object, so the ease-off must not be limited to closing."""
+    poses = studio.library.poses
+    q0 = np.array(poses[next(iter(poses))].as_vector(), dtype=float)
+    q0[runner.JAW] = 0.0
+    macro = Macro("open_hard", [MacroStep("grip", value="open", duration=0.2, stop_if_empty=True)])
+
+    class Limited(StallingArm):
+        def write(self, q):  # jaws jam at 83.3 degrees, as the real arm does
+            q = np.asarray(q, dtype=float).copy()
+            self.jaw_commands.append(float(q[runner.JAW]))
+            q[runner.JAW] = min(float(q[runner.JAW]), 83.3)
+            NoArm.write(self, q)
+
+    arm = Limited(q0, blocked_at=0.0)
+    arm.is_simulated = False
+    events = list(runner.execute(runner.plan(macro, poses, studio.chain, q0, fps=10.0), arm))
+
+    assert any("holding at" in e.message for e in events if e.kind == "note")
+    assert arm.jaw_commands[-1] == pytest.approx(85.3), arm.jaw_commands[-1]
+    assert not [e for e in events if e.kind == "aborted"]
+
+
+@needs_model
+def test_a_later_grip_is_not_pinned_by_an_earlier_stall(studio):
+    """Regression: the eased hold angle was applied to every waypoint that followed,
+    including the next grip's. One stall then pinned the jaws for the whole macro and
+    every later open or close silently did nothing."""
+    poses = studio.library.poses
+    q0 = np.array(poses[next(iter(poses))].as_vector(), dtype=float)
+    q0[runner.JAW] = 90.0
+    macro = Macro(
+        "grab_then_release",
+        [
+            MacroStep("grip", value="close", duration=0.2),  # stalls on the object
+            MacroStep("grip", value="open", duration=0.2),  # must still be obeyed
+        ],
+    )
+    arm = StallingArm(q0, blocked_at=20.0)  # jaws cannot close past 20 degrees
+    list(runner.execute(runner.plan(macro, poses, studio.chain, q0, fps=10.0), arm))
+
+    assert max(arm.jaw_commands) > 80.0, (
+        f"the open was never commanded; jaw only ever asked for {sorted(set(arm.jaw_commands))}"
+    )
+
+
 def test_grip_hold_angle_never_asks_for_more_than_was_asked_for():
     from arm import grip_hold_angle
 

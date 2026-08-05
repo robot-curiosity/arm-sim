@@ -30,7 +30,7 @@ uv sync
 | step                          | does                                                              |
 | ----------------------------- | ----------------------------------------------------------------- |
 | `goto <pose>`                 | Travel to a taught pose over its own duration                     |
-| `grip open / close / <angle>` | Move the jaws. **guard** halts the macro if they close on nothing |
+| `grip open / close / <angle>` | Move the jaws. **guard** halts the macro if they close on nothing. Closing only — an open has nothing to grab, so the guard is greyed out there |
 | `wait <seconds>`              | Pause                                                             |
 
 Plus a repeat count on the macro as a whole. Macros are stored in

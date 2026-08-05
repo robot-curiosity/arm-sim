@@ -63,7 +63,14 @@ class Leg:
     waypoints: list[np.ndarray] = field(default_factory=list)
     seconds: float = 0.0  # wait only
     jaw_target: float | None = None  # grip only
+    jaw_from: float = 0.0  # grip only: jaw angle the leg starts from
     stop_if_empty: bool = False
+
+    @property
+    def closing(self) -> bool:
+        """Whether this grip narrows the jaws. Only a close can fail to find an
+        object; an open that reaches its angle has simply succeeded."""
+        return self.jaw_target is not None and self.jaw_target < self.jaw_from
 
 
 @dataclass
@@ -177,6 +184,7 @@ def plan(
                     step.describe(),
                     waypoints=waypoints,
                     jaw_target=jaw_target,
+                    jaw_from=float(q[JAW]),
                     stop_if_empty=step.stop_if_empty,
                 )
             )
@@ -212,6 +220,12 @@ def execute(
             return
 
         yield RunEvent("step_start", leg.label, leg.step_index, leg.iteration)
+
+        # A grip commands the jaw itself, so it clears any hold left by an earlier
+        # stall. Without this the first stall would pin the jaws for the whole macro
+        # and every later grip would silently do nothing.
+        if leg.kind == "grip":
+            jaw_hold = None
 
         if leg.kind == "wait":
             deadline = time.perf_counter() + leg.seconds / max(0.01, time_scale)
@@ -257,11 +271,13 @@ def execute(
                         leg.iteration,
                     )
             else:
+                # Easing off is about servo current, so it applies to any stall in
+                # either direction — jaws that cannot quite reach their open angle
+                # strain exactly as hard as jaws holding an object.
                 holding = grip_stalled(leg.jaw_target, float(reached[JAW]))
                 if holding:
-                    # Ease off immediately, not just for the legs that follow: a macro
-                    # ending on its grip would otherwise leave the servo straining for
-                    # as long as the arm stays powered.
+                    # Immediately, not just for the legs that follow: a macro ending on
+                    # its grip would otherwise strain for as long as the arm is powered.
                     jaw_hold = grip_hold_angle(leg.jaw_target, float(reached[JAW]))
                     eased = reached.copy()
                     eased[JAW] = jaw_hold
@@ -274,7 +290,18 @@ def execute(
                     )
                 else:
                     jaw_hold = None  # jaws move freely; the planned angle is reachable
-                if not holding and leg.stop_if_empty:
+
+                if leg.stop_if_empty and not leg.closing:
+                    # Guarding an opening command is meaningless: there is nothing to
+                    # fail to grab, and reaching the angle is success. Saying so beats
+                    # aborting a macro that did exactly what it was told.
+                    yield RunEvent(
+                        "note",
+                        f"grab check ignored — '{leg.label}' opens the jaws",
+                        leg.step_index,
+                        leg.iteration,
+                    )
+                elif leg.stop_if_empty and not holding:
                     yield RunEvent(
                         "aborted",
                         f"jaws closed to {reached[JAW]:.1f}° — nothing there",

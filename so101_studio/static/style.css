@@ -191,6 +191,8 @@ input:focus, select:focus { outline: none; border-color: #3f4756; }
 .steps .rm:hover { color: var(--danger); }
 .steps .empty { color: #5b6270; font-style: italic; padding: 6px; }
 .stopempty { display: flex; align-items: center; gap: 3px; color: var(--warn); font-size: 10px; cursor: pointer; }
+/* A guard that cannot apply to this step should not look armed. */
+.stopempty.off { color: var(--dim); cursor: not-allowed; }
 
 /* ---------------------------------------------------------------- stage */
 
