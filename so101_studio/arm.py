@@ -30,6 +30,18 @@ from state import ALL_JOINTS
 # Above it, the servos stalled on something. Matches so101_poses.py.
 GRIP_STALL_DEG = 2.0
 
+# How far past the stall to keep commanding once the jaws have stopped moving.
+#
+# A Feetech servo's effort tracks the gap between the commanded angle and the real
+# one. Holding an object the jaws stalled 9 degrees short of means a 9 degree gap
+# that never closes, so the motor pulls hard for as long as torque is on -- long
+# after the macro has finished. That is what trips its overload protection, and an
+# overloaded servo latches the fault and drops off the bus entirely.
+#
+# Commanding a small deliberate overshoot past where the jaws actually stopped still
+# grips, at a fraction of the current.
+GRIP_HOLD_DEG = 2.0
+
 
 class ArmLink(Protocol):
     """A source of joint angles that can also be commanded to new ones."""
@@ -135,3 +147,15 @@ def grip_stalled(target_deg: float, reached_deg: float) -> bool:
     commanded angle exactly — means the jaws closed on air.
     """
     return abs(reached_deg - target_deg) > GRIP_STALL_DEG
+
+
+def grip_hold_angle(target_deg: float, reached_deg: float) -> float:
+    """The angle to keep commanding after the jaws stalled at `reached_deg`.
+
+    Never past the angle originally asked for, so this can only ever reduce how hard
+    the servo pulls — and only ever leaves the jaws where they physically already are,
+    give or take the overshoot.
+    """
+    if target_deg < reached_deg:  # closing
+        return max(target_deg, reached_deg - GRIP_HOLD_DEG)
+    return min(target_deg, reached_deg + GRIP_HOLD_DEG)

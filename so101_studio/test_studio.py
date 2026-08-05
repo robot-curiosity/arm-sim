@@ -287,6 +287,67 @@ def test_hidden_elements_stay_hidden():
         assert f'id="{element_id}"' in html
 
 
+class StallingArm(NoArm):
+    """An arm whose jaws cannot get past `blocked_at`, as if gripping an object."""
+
+    is_simulated = False
+
+    def __init__(self, q, blocked_at: float):
+        super().__init__(q)
+        self.blocked_at = blocked_at
+        self.jaw_commands: list[float] = []
+
+    def write(self, q):
+        q = np.asarray(q, dtype=float).copy()
+        self.jaw_commands.append(float(q[runner.JAW]))
+        q[runner.JAW] = max(float(q[runner.JAW]), self.blocked_at)
+        super().write(q)
+
+
+@needs_model
+def test_a_stalled_grip_stops_straining_against_the_object(studio):
+    """Regression, from a real overload: planning bakes the *commanded* jaw angle
+    into every later waypoint. Once the jaws stall that angle is unreachable, so the
+    servo pulled at full current for the rest of the run and stayed there after it
+    finished — until the motor latched its overload fault and left the bus."""
+    poses = studio.library.poses
+    names = list(poses)
+    macro = Macro(
+        "grab_and_go",
+        [
+            MacroStep("grip", value="close", duration=0.2),
+            MacroStep("goto", pose=names[0], duration=0.2),
+        ],
+    )
+    blocked_at = 8.5
+    q0 = np.array(poses[names[0]].as_vector(), dtype=float)
+    arm = StallingArm(q0, blocked_at)
+    p = runner.plan(macro, poses, studio.chain, q0, fps=10.0)
+
+    notes = [e.message for e in runner.execute(p, arm) if e.kind == "note"]
+    assert any("holding at" in n for n in notes), notes
+
+    # Everything commanded after the stall must respect where the jaws really are.
+    after_stall = arm.jaw_commands[arm.jaw_commands.index(0.0) + 1 :]
+    assert after_stall, "no jaw commands issued after the grip"
+    for angle in after_stall:
+        assert angle > blocked_at - 3.0, f"still straining: commanded {angle}° against {blocked_at}°"
+
+    # And the last thing the servo is left holding is not the impossible angle.
+    assert arm.jaw_commands[-1] > blocked_at - 3.0
+
+
+def test_grip_hold_angle_never_asks_for_more_than_was_asked_for():
+    from arm import grip_hold_angle
+
+    # Closing: ease back off the object, but never past the original request.
+    assert grip_hold_angle(target_deg=0.0, reached_deg=8.5) == pytest.approx(6.5)
+    assert grip_hold_angle(target_deg=0.0, reached_deg=1.0) == pytest.approx(0.0)
+    # Opening against a mechanical limit is the same problem mirrored.
+    assert grip_hold_angle(target_deg=90.0, reached_deg=83.3) == pytest.approx(85.3)
+    assert grip_hold_angle(target_deg=90.0, reached_deg=89.5) == pytest.approx(90.0)
+
+
 def _app_js() -> str:
     return (Path(__file__).parent / "static" / "app.js").read_text()
 

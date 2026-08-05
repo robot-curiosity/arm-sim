@@ -34,7 +34,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
-from arm import ArmLink, grip_stalled
+from arm import ArmLink, grip_hold_angle, grip_stalled
 from chain import Chain
 from state import ARM_JOINTS, Macro, Pose
 
@@ -200,6 +200,12 @@ def execute(
     done_waypoints = 0
     total = max(1, plan_.total_waypoints)
 
+    # Planning bakes the jaw angle it *asked* for into every later waypoint. Once the
+    # jaws stall on an object that angle is unreachable, so replaying it means the
+    # servo strains against the object for the rest of the run and beyond. From the
+    # stall onward the jaw is commanded to where it actually got to instead.
+    jaw_hold: float | None = None
+
     for leg in plan_.legs:
         if stop.is_set():
             yield RunEvent("aborted", "stopped", leg.step_index, leg.iteration)
@@ -222,6 +228,9 @@ def execute(
                 yield RunEvent("aborted", "stopped", leg.step_index, leg.iteration)
                 return
             t0 = time.perf_counter()
+            if jaw_hold is not None:
+                q_i = q_i.copy()
+                q_i[JAW] = jaw_hold
             arm.write(q_i)
             done_waypoints += 1
             yield RunEvent(
@@ -250,13 +259,22 @@ def execute(
             else:
                 holding = grip_stalled(leg.jaw_target, float(reached[JAW]))
                 if holding:
+                    # Ease off immediately, not just for the legs that follow: a macro
+                    # ending on its grip would otherwise leave the servo straining for
+                    # as long as the arm stays powered.
+                    jaw_hold = grip_hold_angle(leg.jaw_target, float(reached[JAW]))
+                    eased = reached.copy()
+                    eased[JAW] = jaw_hold
+                    arm.write(eased)
                     yield RunEvent(
                         "note",
-                        f"jaws stopped at {reached[JAW]:.1f}° — holding something",
+                        f"jaws stopped at {reached[JAW]:.1f}° — holding at {jaw_hold:.1f}°",
                         leg.step_index,
                         leg.iteration,
                     )
-                elif leg.stop_if_empty:
+                else:
+                    jaw_hold = None  # jaws move freely; the planned angle is reachable
+                if not holding and leg.stop_if_empty:
                     yield RunEvent(
                         "aborted",
                         f"jaws closed to {reached[JAW]:.1f}° — nothing there",

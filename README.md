@@ -74,6 +74,10 @@ real hardware time to learn:
   makes the arm fall the moment a script ends.
 - **`goto` holds the current jaw angle** instead of replaying the pose's recorded
   grip, which would drop whatever the arm is carrying.
+- **A stalled grip eases off.** Once the jaws stop on an object, the jaw is commanded
+  to where it actually reached rather than the angle originally asked for. Leaving
+  the gap in place makes the servo pull hard for as long as the arm is powered, which
+  trips its overload protection and drops the motor off the bus.
 - In the GUI: dry run is the default, live run needs confirmation and turns the
   header red, space bar stops, and closing the browser tab halts a live run within
   two seconds.
