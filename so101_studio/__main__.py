@@ -44,6 +44,20 @@ from chain import Chain  # noqa: E402
 from server import Studio, serve  # noqa: E402
 from state import Library  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def data_path(relative: str) -> Path:
+    """Resolve a data file against the current directory, then the repo root.
+
+    Without the fallback these paths depend on where you happen to be standing,
+    so launching from a subdirectory fails with a confusing "URDF not found".
+    Explicit paths given on the command line still win, since they arrive absolute
+    or already relative to the caller's cwd.
+    """
+    local = Path(relative)
+    return local if local.exists() else REPO_ROOT / relative
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -70,20 +84,22 @@ def main() -> int:
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser")
     args = parser.parse_args()
 
-    urdf = Path(args.urdf)
+    urdf = data_path(args.urdf)
+    meshes = data_path(args.meshes)
     if not urdf.exists():
         print(
             f"URDF not found at {urdf}.\n"
-            "It and the STL meshes are not in git — see SO101/README.md to re-download them.",
+            f"It and the STL meshes are not in git. To fetch them:\n"
+            f"    {REPO_ROOT / 'scripts' / 'fetch_model.sh'}",
             file=sys.stderr,
         )
         return 1
 
-    pairs = Path(args.collision_pairs)
+    pairs = data_path(args.collision_pairs)
     if not pairs.exists():
         print(f"note: {pairs} missing — running without self-collision checking", file=sys.stderr)
 
-    library = Library(Path(args.poses), Path(args.macros))
+    library = Library(data_path(args.poses), data_path(args.macros))
     library.load()
 
     chain = Chain(urdf, pairs if pairs.exists() else None)
@@ -94,7 +110,7 @@ def main() -> int:
         try:
             from viewer import Viewer
 
-            viewer = Viewer(urdf, args.meshes, args.table_z)
+            viewer = Viewer(urdf, meshes, args.table_z)
             meshcat_url = viewer.url
         except Exception as exc:
             print(f"note: 3D view unavailable ({exc}) — continuing without it", file=sys.stderr)
