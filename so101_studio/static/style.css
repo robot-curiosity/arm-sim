@@ -191,6 +191,13 @@ input:focus, select:focus { outline: none; border-color: #3f4756; }
 .steps .rm:hover { color: var(--danger); }
 .steps .empty { color: #5b6270; font-style: italic; padding: 6px; }
 .stopempty { display: flex; align-items: center; gap: 3px; color: var(--warn); font-size: 10px; cursor: pointer; }
+.motion { display: flex; flex-direction: column; gap: 6px; }
+.motion label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
+.motion label span { flex: 0 0 44px; }
+.motion label em { font-style: normal; font-size: 10px; }
+.motion input[type="number"] { width: 72px; }
+.motion input:disabled { opacity: 0.5; }
+
 /* A guard that cannot apply to this step should not look armed. */
 .stopempty.off { color: var(--dim); cursor: not-allowed; }
 

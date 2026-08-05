@@ -33,6 +33,7 @@ import numpy as np
 import runner
 from arm import NoArm, RealArm
 from chain import Chain
+from profile import MotionLimits, ProfileError
 from state import ALL_JOINTS, ARM_JOINTS, Library, Macro, MacroStep, Pose
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -55,6 +56,7 @@ class Studio:
         table_z: float | None,
         table_margin: float,
         fps: float,
+        limits: MotionLimits | None = None,
     ):
         self.lock = threading.RLock()
         self.library = library
@@ -63,6 +65,7 @@ class Studio:
         self.table_z = table_z
         self.table_margin = table_margin
         self.fps = fps
+        self.limits = limits or MotionLimits()
 
         try:
             self.joint_limits = chain.joint_limits()
@@ -126,6 +129,12 @@ class Studio:
             "table_z": self.table_z,
             "joint_names": list(ALL_JOINTS),
             "joint_limits": {j: list(v) for j, v in self.joint_limits.items()},
+            "motion": {
+                "vel": self.limits.vel_deg_s,
+                "accel": self.limits.accel_deg_s2,
+                "jerk": self.limits.jerk_deg_s3,
+                "smooth": self.limits.smooth,
+            },
             "poses": {
                 name: {
                     "joints": {k: round(v, 3) for k, v in p.joints.items()},
@@ -196,6 +205,7 @@ class Studio:
                 fps=self.fps,
                 table_z=self.table_z,
                 table_margin=self.table_margin,
+                limits=self.limits,
             )
         except runner.PreflightError as exc:
             self.run_state = _idle_run_state()
@@ -223,6 +233,10 @@ class Studio:
             f"{'LIVE' if live else 'dry'} run of '{macro_name}' — "
             f"{plan.total_waypoints} waypoints, ~{plan.duration_s:.1f}s"
         )
+        # Say when the profile overrode a duration, rather than silently taking
+        # longer than the macro says it will.
+        for warning in dict.fromkeys(plan.warnings):
+            self.note(warning, "warn")
 
         self.run_thread = threading.Thread(
             target=self._run_worker, args=(plan, target_arm, live), daemon=True
@@ -347,6 +361,29 @@ def handle_command(studio: Studio, body: dict[str, Any]) -> dict[str, Any]:
             if studio.mirror and not studio.connected:
                 studio.mirror = False
                 raise UserError("mirroring needs a connected arm")
+
+        elif cmd == "set_motion":
+            if studio.run_state["active"]:
+                # Limits are consumed at planning time, so changing them mid-run would
+                # take effect on nothing while appearing to have taken effect.
+                raise UserError("cannot change motion limits while a run is in progress")
+            current = studio.limits
+            try:
+                proposed = MotionLimits(
+                    vel_deg_s=float(body.get("vel", current.vel_deg_s)),
+                    accel_deg_s2=float(body.get("accel", current.accel_deg_s2)),
+                    jerk_deg_s3=float(body.get("jerk", current.jerk_deg_s3)),
+                    smooth=bool(body.get("smooth", current.smooth)),
+                )
+                proposed.validate()
+            except (TypeError, ValueError, ProfileError) as exc:
+                raise UserError(str(exc)) from exc
+            studio.limits = proposed
+            studio.note(
+                f"motion limits: {proposed.vel_deg_s:g}°/s, {proposed.accel_deg_s2:g}°/s², "
+                f"{proposed.jerk_deg_s3:g}°/s³"
+                + ("" if proposed.smooth else " (profile off — linear)")
+            )
 
         elif cmd == "set_joints":
             values = body.get("values")

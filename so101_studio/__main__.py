@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from chain import Chain  # noqa: E402
+from profile import MotionLimits, ProfileError  # noqa: E402
 from server import Studio, serve  # noqa: E402
 from state import Library  # noqa: E402
 
@@ -78,6 +79,21 @@ def main() -> int:
     )
     parser.add_argument("--table-margin", type=float, default=0.02)
     parser.add_argument("--fps", type=float, default=30.0, help="Waypoints per second")
+    parser.add_argument("--max-vel", type=float, default=180.0, help="Joint speed ceiling, °/s")
+    parser.add_argument("--max-accel", type=float, default=900.0, help="Joint accel ceiling, °/s²")
+    parser.add_argument(
+        "--max-jerk",
+        type=float,
+        default=9000.0,
+        help="Joint jerk ceiling, °/s³. Lower is gentler and slower; this is the knob "
+        "that trades settling time against ringing.",
+    )
+    parser.add_argument(
+        "--linear",
+        action="store_true",
+        help="Disable the motion profile and interpolate straight, as before. For "
+        "comparing against the smoothed motion.",
+    )
     parser.add_argument("--http-port", type=int, default=8811)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--no-3d", action="store_true", help="Skip meshcat (2D readouts only)")
@@ -115,7 +131,19 @@ def main() -> int:
         except Exception as exc:
             print(f"note: 3D view unavailable ({exc}) — continuing without it", file=sys.stderr)
 
-    studio = Studio(library, chain, viewer, args.table_z, args.table_margin, args.fps)
+    try:
+        limits = MotionLimits(
+            vel_deg_s=args.max_vel,
+            accel_deg_s2=args.max_accel,
+            jerk_deg_s3=args.max_jerk,
+            smooth=not args.linear,
+        )
+        limits.validate()
+    except ProfileError as exc:
+        print(f"bad motion limits: {exc}", file=sys.stderr)
+        return 1
+
+    studio = Studio(library, chain, viewer, args.table_z, args.table_margin, args.fps, limits)
 
     if args.port:
         try:

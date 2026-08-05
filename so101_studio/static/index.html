@@ -45,6 +45,34 @@
     </section>
 
     <section class="panel">
+      <h2>Motion</h2>
+      <div id="motion" class="motion">
+        <label title="Ceiling on how fast any one joint may travel">
+          <span>speed</span>
+          <input id="mvel" type="number" min="1" max="720" step="1">
+          <em>°/s</em>
+        </label>
+        <label title="Ceiling on how hard any one joint may change speed">
+          <span>accel</span>
+          <input id="maccel" type="number" min="1" max="20000" step="10">
+          <em>°/s²</em>
+        </label>
+        <label title="Lower is gentler and slower. This is the knob that trades settling time against ringing.">
+          <span>jerk</span>
+          <input id="mjerk" type="number" min="1" max="200000" step="100">
+          <em>°/s³</em>
+        </label>
+        <label class="toggle" title="Off reverts to plain interpolation, for comparison">
+          <input id="msmooth" type="checkbox"> smooth profile
+        </label>
+      </div>
+      <p class="hint">
+        A step's duration is a request. If honouring it would break a limit, the step is
+        stretched instead and the log says so.
+      </p>
+    </section>
+
+    <section class="panel">
       <h2>Macro</h2>
       <div class="row">
         <select id="macroselect"></select>

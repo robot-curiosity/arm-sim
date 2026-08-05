@@ -32,6 +32,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import profile as motion  # noqa: E402
 import runner  # noqa: E402
 from arm import NoArm, grip_stalled  # noqa: E402
 from chain import Chain  # noqa: E402
@@ -414,6 +415,126 @@ def test_grip_hold_angle_never_asks_for_more_than_was_asked_for():
     # Opening against a mechanical limit is the same problem mirrored.
     assert grip_hold_angle(target_deg=90.0, reached_deg=83.3) == pytest.approx(85.3)
     assert grip_hold_angle(target_deg=90.0, reached_deg=89.5) == pytest.approx(90.0)
+
+
+# ---------------------------------------------------------------- motion profile
+
+
+def _traj(plan) -> np.ndarray:
+    """One continuous trajectory. Leg boundaries are where linear interpolation
+    hides its jerk, so measuring per-leg would flatter it."""
+    rows = [plan.q_start]
+    for leg in plan.legs:
+        rows.extend(leg.waypoints)
+    return np.array(rows)
+
+
+def test_the_profile_starts_and_ends_at_rest():
+    """A velocity step at the ends is what makes a servo overshoot and ring."""
+    s = motion.scaling(120)
+    v = np.diff(s)
+    assert v[0] < v.max() / 50, f"leg starts at {v[0] / v.max():.1%} of peak speed"
+    assert v[-1] < v.max() / 50, f"leg ends at {v[-1] / v.max():.1%} of peak speed"
+    assert np.all(v >= -1e-12), "profile reverses — that is the oscillation itself"
+    assert s[-1] == 1.0, "must land exactly on the target, not near it"
+
+
+def test_a_duration_that_would_break_a_limit_is_stretched():
+    limits = motion.MotionLimits(vel_deg_s=90.0, accel_deg_s2=300.0, jerk_deg_s3=2000.0)
+    assert motion.min_duration(180.0, limits) > 4.0
+    assert motion.min_duration(0.0, limits) == 0.0
+
+
+@needs_model
+def test_profiling_cuts_jerk_against_plain_interpolation(studio):
+    poses = studio.library.poses
+    names = list(poses)
+    macro = Macro("sweep", [MacroStep("goto", pose=n, duration=1.0) for n in names[:3]])
+    q0 = np.array(poses[names[0]].as_vector(), dtype=float)
+
+    def peak_jerk(smooth):
+        p = runner.plan(
+            macro, poses, studio.chain, q0, fps=30.0,
+            limits=motion.MotionLimits(smooth=smooth),
+        )
+        return float(np.abs(np.diff(np.diff(_traj(p), axis=0) * 30.0, 2, axis=0) * 900.0).max())
+
+    assert peak_jerk(True) < peak_jerk(False) / 5.0
+
+
+# ---------------------------------------------------------------- safeguards
+
+
+def test_bad_limits_are_refused_rather_than_used():
+    for bad in ({"vel_deg_s": 0.0}, {"accel_deg_s2": -1.0}, {"jerk_deg_s3": float("nan")}):
+        with pytest.raises(motion.ProfileError):
+            motion.MotionLimits(**bad).validate()
+
+
+@pytest.mark.parametrize(
+    "corrupt,expected",
+    [
+        (lambda w: w.__setitem__(2, w[2] * np.nan), "finite"),
+        (lambda w: w.__setitem__(-1, w[-1] + 5.0), "ends"),
+        (lambda w: w.__setitem__(3, w[3] + 40.0), "overshoot"),
+    ],
+)
+def test_a_rogue_trajectory_is_caught_before_it_is_sent(corrupt, expected):
+    """The whole point of re-measuring: the profile maths is not trusted on its own.
+    Whatever goes wrong upstream, these waypoints must not reach the arm."""
+    q_from = np.zeros(6)
+    q_to = np.full(6, 30.0)
+    waypoints = [q_from + s * (q_to - q_from) for s in motion.scaling(30)]
+    corrupt(waypoints)
+
+    with pytest.raises(motion.ProfileError, match=expected):
+        motion.check(waypoints, q_from, q_to, 1.0, 30.0, motion.MotionLimits(), None, "leg")
+
+
+def test_a_trajectory_outside_the_joint_limits_is_refused():
+    q_from = np.zeros(6)
+    q_to = np.full(6, 200.0)  # past every real joint limit
+    waypoints = [q_from + s * (q_to - q_from) for s in motion.scaling(60)]
+    bounds = [(-110.0, 110.0)] * 6
+
+    with pytest.raises(motion.ProfileError, match="outside its"):
+        motion.check(waypoints, q_from, q_to, 2.0, 30.0, motion.MotionLimits(), bounds, "leg")
+
+
+@needs_model
+def test_a_rogue_profile_aborts_the_plan_and_moves_nothing(studio, monkeypatch):
+    """A profile that overshoots must stop the macro at planning time, keeping the
+    same move-nothing guarantee as a collision."""
+    poses = studio.library.poses
+    names = list(poses)
+    macro = Macro("m", [MacroStep("goto", pose=names[1], duration=1.0)])
+    q0 = np.array(poses[names[0]].as_vector(), dtype=float)
+
+    real_scaling = motion.scaling
+
+    def overshooting(n_steps, smooth=True):
+        s = real_scaling(n_steps, smooth)
+        s[n_steps // 2] = 1.6  # a 60% overshoot partway through
+        return s
+
+    monkeypatch.setattr(runner.motion, "scaling", overshooting)
+
+    # Collision checking catches this one too, and fires first. Turning it off leaves
+    # the profile check as the only thing standing between the fault and the arm,
+    # which is exactly what needs proving.
+    with pytest.raises(runner.PreflightError, match="overshoot"):
+        runner.plan(macro, poses, studio.chain, q0, fps=30.0, check_self_collision=False)
+
+    with pytest.raises(runner.PreflightError):
+        runner.plan(macro, poses, studio.chain, q0, fps=30.0)
+
+
+def test_the_waypoint_cap_stops_a_runaway_plan():
+    q_from = np.zeros(6)
+    q_to = np.full(6, 1.0)
+    too_many = [q_from] * (motion.MAX_PLAN_WAYPOINTS + 1)
+    with pytest.raises(motion.ProfileError, match="over the cap"):
+        motion.check(too_many, q_from, q_to, 1.0, 30.0, motion.MotionLimits(), None, "leg")
 
 
 def _app_js() -> str:

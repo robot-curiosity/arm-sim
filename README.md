@@ -28,7 +28,14 @@ left, the 3D arm on the right.
 ```bash
 uv run python so101_studio --port /dev/cu.usbmodemXXXX   # connect an arm
 uv run python so101_studio --table-z -0.24               # add a table plane
+uv run python so101_studio --max-jerk 2000               # gentler, slower motion
+uv run python so101_studio --linear                      # profile off, for comparison
 ```
+
+Speed, acceleration and jerk are also editable live in the Motion panel. Jerk is the
+one to reach for: lower means gentler and slower, and it is what trades settling time
+against ringing. Measured on the bundled macros, profiling cuts peak jerk by 30–43×
+and peak acceleration by ~10×, for 10–30% more time.
 
 
 ## What's here
@@ -74,6 +81,14 @@ real hardware time to learn:
   makes the arm fall the moment a script ends.
 - **`goto` holds the current jaw angle** instead of replaying the pose's recorded
   grip, which would drop whatever the arm is carrying.
+- **Legs start and finish at rest.** Motion is shaped so velocity, acceleration and
+  jerk are all zero at both ends of every leg, which is what stops a servo answering
+  a speed step by overshooting and ringing. A duration that would need the arm driven
+  past a limit stretches instead, and the log says so.
+- **The profile is re-measured, not trusted.** Every generated leg is checked for
+  overshoot, non-finite numbers, failing to arrive, leaving the joint limits, and
+  exceeding the speed, acceleration or jerk ceilings — at planning time, so a fault
+  in the maths stops the arm from moving at all.
 - **A stalled grip eases off.** Once the jaws stop on an object, the jaw is commanded
   to where it actually reached rather than the angle originally asked for. Leaving
   the gap in place makes the servo pull hard for as long as the arm is powered, which

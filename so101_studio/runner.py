@@ -34,8 +34,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
+import profile as motion
 from arm import ArmLink, grip_hold_angle, grip_stalled
 from chain import Chain
+from profile import MotionLimits, ProfileError
 from state import ARM_JOINTS, Macro, Pose
 
 N_ARM = len(ARM_JOINTS)
@@ -111,12 +113,17 @@ def plan(
     check_self_collision: bool = True,
     table_z: float | None = None,
     table_margin: float = 0.02,
+    limits: MotionLimits | None = None,
 ) -> Plan:
     """Expand a macro into validated waypoints. Raises PreflightError if any
     configuration along the way is unsafe."""
     problems = macro.validate(set(poses))
     if problems:
         raise PreflightError("; ".join(problems))
+
+    limits = limits or MotionLimits()
+    limits.validate()
+    bounds = [chain.joint_limits()[j] for j in ARM_JOINTS] if check_self_collision else None
 
     q_start = np.asarray(q_start, dtype=float).copy()
 
@@ -149,10 +156,26 @@ def plan(
                 duration = step.duration
                 jaw_target = target[JAW]
 
-            n_steps = max(1, int(round(duration * fps)))
+            # A duration is a request. If honouring it would need the arm driven past
+            # a limit the leg is stretched instead, because the alternative is asking
+            # the servos for something they answer with an overshoot.
+            travel = float(np.abs(target - q).max())
+            needed = motion.min_duration(travel, limits)
+            if needed > duration + 1e-9:
+                warnings.append(
+                    f"'{step.describe()}' stretched {duration:g}s → {needed:.2f}s to stay within limits"
+                )
+                duration = needed
+
+            # Ceiling, not rounding. Rounding down shortens the leg below the duration
+            # the limits just demanded, which puts the peak back over the ceiling by a
+            # hair — the arithmetic must not undo its own safeguard.
+            n_steps = max(1, int(np.ceil(duration * fps - 1e-9)))
+            duration = n_steps / fps
+            scale = motion.scaling(n_steps, limits.smooth)
             waypoints = []
             for i in range(1, n_steps + 1):
-                alpha = i / n_steps
+                alpha = float(scale[i - 1])
                 q_i = (1.0 - alpha) * q + alpha * target
 
                 if check_self_collision:
@@ -176,6 +199,17 @@ def plan(
 
                 waypoints.append(q_i)
 
+            # Measure what actually came out. Everything above is arithmetic that can
+            # be wrong; this is the part that refuses to hand a bad leg to the arm.
+            try:
+                warnings.extend(
+                    motion.check(
+                        waypoints, q, target, duration, fps, limits, bounds, step.describe()
+                    )
+                )
+            except ProfileError as exc:
+                raise PreflightError(str(exc), step_index, iteration) from exc
+
             legs.append(
                 Leg(
                     step_index,
@@ -189,6 +223,13 @@ def plan(
                 )
             )
             q = target.copy()
+
+    total = sum(len(leg.waypoints) for leg in legs)
+    if total > motion.MAX_PLAN_WAYPOINTS:
+        raise PreflightError(
+            f"plan is {total} waypoints, over the {motion.MAX_PLAN_WAYPOINTS} cap — "
+            f"reduce the repeat count or the durations"
+        )
 
     return Plan(legs=legs, q_start=q_start, tolerated=tolerated, warnings=warnings, fps=fps)
 
