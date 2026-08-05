@@ -46,7 +46,16 @@ async function post(cmd, extra = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (data && data.joints) { S = data; render(); }
-  if (!res.ok) { toast(data.error || `${cmd} failed`); return null; }
+  if (!res.ok) {
+    let message = data.error || `${cmd} failed`;
+    // The page is served fresh from disk on every reload; the Python is not. Say so,
+    // because "unknown command" on its own reads like a bug in the page.
+    if (message.includes("unknown command")) {
+      message += " — the running server is older than this page. Restart it.";
+    }
+    toast(message);
+    return null;
+  }
   return data;
 }
 
@@ -219,6 +228,10 @@ function queueJog(values) {
 
 function renderMotion() {
   const m = S.motion;
+  // A long-running server can be older than the page it just served, since the
+  // static files reload on refresh and the Python does not. Hide the panel rather
+  // than offer a control the server will reject.
+  $("motionpanel").hidden = !m;
   if (!m) return;
   const box = $("motion");
   // Same rule as every other input here: never overwrite what is being typed.

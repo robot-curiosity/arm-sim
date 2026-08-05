@@ -567,6 +567,18 @@ def test_edits_redraw_the_step_list_immediately():
     assert "renderSteps(true)" in edits
 
 
+def test_controls_the_server_cannot_honour_are_not_offered():
+    """A long-running server can be older than the page it just served, since the
+    static files reload on refresh and the Python does not. Clicking a control that
+    the server has never heard of reads as a bug in the page."""
+    html = (Path(__file__).parent / "static" / "index.html").read_text()
+    assert 'id="motionpanel" hidden' in html, "the Motion panel must start hidden"
+
+    source = _app_js()
+    assert '$("motionpanel").hidden = !m' in source
+    assert "unknown command" in source, "an out-of-date server should say so"
+
+
 def test_slider_release_is_tracked_on_the_document():
     """Listening for the release on the slider itself misses one that lands off the
     track, which froze every slider against server updates for the rest of the run."""
