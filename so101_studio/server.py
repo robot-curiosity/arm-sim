@@ -58,6 +58,14 @@ WATCHDOG_S = 2.0
 
 MAX_LOG = 200
 
+# How often to ask the servos how hard they are working.
+#
+# Every sample is an extra transaction on the same serial bus the position reads use,
+# and that bus is the one that says "There is no status packet!" when it gets crowded.
+# Twice a second is plenty to watch a strain build -- the fault being watched for needs
+# seconds of sustained load to trip -- and leaves the bus almost entirely to position.
+EFFORT_PERIOD_S = 0.5
+
 
 class Studio:
     """Everything the app knows, guarded by one lock."""
@@ -104,6 +112,11 @@ class Studio:
         self.run_state: dict[str, Any] = _idle_run_state()
         self.log: list[dict[str, str]] = []
         self.last_poll = time.monotonic()
+
+        self.effort: dict[str, Any] = {}
+        self.effort_error = ""
+        self._effort_at = 0.0
+        self._straining: set[str] = set()
 
         self._render(force=True)
 
@@ -181,6 +194,11 @@ class Studio:
                 "smooth": self.limits.smooth,
             },
             "shaper": self._shaper_snapshot(),
+            "effort": {
+                "joints": dict(self.effort),
+                "error": self.effort_error,
+                "supported": bool(self.connected),
+            },
             "force": {
                 "guard": self.force.guard_deg,
                 "hold": self.force.hold_deg,
@@ -244,6 +262,10 @@ class Studio:
             self.arm = NoArm(self.q)
             self.connected = False
             self.mirror = False
+            # Stale load numbers on a disconnected arm would read as live ones.
+            self.effort = {}
+            self.effort_error = ""
+            self._straining = set()
             self.note("disconnected — arm left holding position")
 
     # ---------- running ----------
@@ -384,6 +406,52 @@ class Studio:
                 return
             with self.lock:
                 self.set_q(q)
+
+        self._sample_effort()
+
+    def _sample_effort(self) -> None:
+        """Ask the servos how hard they are working, and say so when it is too hard."""
+        with self.lock:
+            # Never during a live run. The run loop is writing waypoints on a clock,
+            # and stealing bus time from it would show up as motion jitter -- which is
+            # exactly the thing all the profiling work was for.
+            if not self.connected or self.run_state["active"]:
+                return
+            if time.monotonic() - self._effort_at < EFFORT_PERIOD_S:
+                return
+            self._effort_at = time.monotonic()
+            arm = self.arm
+
+        try:
+            reading = arm.read_effort()
+            error = ""
+        except Exception as exc:
+            reading, error = {}, str(exc)
+
+        with self.lock:
+            self.effort = {
+                joint: {
+                    "load": round(e.load_pct, 1),
+                    "overload": round(e.overload_pct, 1),
+                    "strain": round(e.strain, 3),
+                    "current_ma": None if e.current_ma is None else round(e.current_ma, 1),
+                }
+                for joint, e in reading.items()
+            }
+            # A read failure is worth showing in the panel, but not worth a log line
+            # every half second on a flaky bus.
+            self.effort_error = error
+
+            now = {j for j, e in reading.items() if e.straining}
+            for joint in sorted(now - self._straining):
+                pct = reading[joint].load_pct
+                limit = reading[joint].overload_pct
+                self.note(
+                    f"{joint} straining at {abs(pct):.0f}% of torque — its overload "
+                    f"trips at {limit:.0f}% and drops the motor off the bus",
+                    "warn",
+                )
+            self._straining = now
 
 
 class UserError(Exception):

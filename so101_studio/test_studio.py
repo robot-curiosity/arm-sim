@@ -848,3 +848,211 @@ def test_watchdog_halts_a_live_run_when_the_browser_goes_quiet(studio):
 
     assert not studio.run_state["active"], "watchdog failed to halt the live run"
     assert any("silent" in e["message"] for e in studio.log)
+
+
+# ---------------------------------------------------------------- effort
+
+
+class FakeEffortBus:
+    """A servo bus that answers the read-only effort registers."""
+
+    def __init__(self, load=None, overload=None, current=None, fail=()):
+        self.load = load or dict.fromkeys(ALL_JOINTS, 0)
+        self.overload = overload
+        self.current = current
+        self.fail = set(fail)
+        self.reads: list[tuple[str, bool]] = []
+
+    def sync_read(self, data_name, motors=None, *, normalize=True, num_retry=0):
+        self.reads.append((data_name, normalize))
+        if data_name in self.fail:
+            raise RuntimeError(f"no status packet for {data_name}")
+        if data_name == "Present_Load":
+            return dict(self.load)
+        if data_name == "Overload_Torque":
+            return dict(self.overload if self.overload is not None else {})
+        if data_name == "Present_Current":
+            return dict(self.current if self.current is not None else {})
+        raise AssertionError(f"unexpected register {data_name}")
+
+
+def _real_arm_with(bus):
+    from arm import RealArm
+
+    link = object.__new__(RealArm)
+    link.robot = type("R", (), {"bus": bus})()
+    link._overload_pct = link._read_overload_thresholds()
+    return link
+
+
+def test_load_is_read_as_signed_percent_against_the_servos_own_trip_point():
+    """Present_Load counts 0.1% units of full torque, so 600 is 60%. What makes it
+    worth reading rather than guessing at is that the same number is what the servo's
+    overload protection compares against Overload_Torque -- so scaling by that gives
+    a real distance to the fault, not an invented one."""
+    bus = FakeEffortBus(
+        load={j: 120 for j in ALL_JOINTS} | {"gripper": 600},
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+    )
+    effort = _real_arm_with(bus).read_effort()
+
+    assert effort["gripper"].load_pct == pytest.approx(60.0)
+    assert effort["gripper"].strain == pytest.approx(0.75)
+    assert effort["shoulder_pan"].load_pct == pytest.approx(12.0)
+
+    # None of these registers is a joint angle. Putting them through the position
+    # calibration would silently turn percentages into degrees.
+    assert all(normalize is False for _, normalize in bus.reads)
+
+
+def test_a_servo_pushing_the_other_way_still_reads_as_strain():
+    """Bit 10 of Present_Load is direction, not magnitude. Treating a joint holding a
+    load one way as unstrained would miss exactly the case worth watching."""
+    bus = FakeEffortBus(
+        load={j: 0 for j in ALL_JOINTS} | {"elbow_flex": -700},
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+    )
+    effort = _real_arm_with(bus).read_effort()
+
+    assert effort["elbow_flex"].load_pct == pytest.approx(-70.0)
+    assert effort["elbow_flex"].straining is True
+
+
+def test_a_servo_that_will_not_report_its_trip_point_is_not_read_as_already_overloaded():
+    """A missing Overload_Torque read must not leave a threshold of zero, which would
+    divide every reading into permanent alarm."""
+    from arm import FALLBACK_OVERLOAD_PCT
+
+    for bus in (
+        FakeEffortBus(load=dict.fromkeys(ALL_JOINTS, 100), fail={"Overload_Torque"}),
+        FakeEffortBus(
+            load=dict.fromkeys(ALL_JOINTS, 100), overload=dict.fromkeys(ALL_JOINTS, 0)
+        ),
+    ):
+        effort = _real_arm_with(bus).read_effort()
+        assert effort["gripper"].overload_pct == FALLBACK_OVERLOAD_PCT
+        assert effort["gripper"].straining is False, "10% must not read as an alarm"
+
+
+def test_a_firmware_without_current_sensing_says_so_instead_of_reporting_zero():
+    """Some STS3215 firmware never populates Present_Current. Showing '0 mA' beside a
+    visibly straining arm would be a lie about a measurement rather than an admission
+    of a missing one -- and it must not cost the load reading that does work."""
+    quiet = FakeEffortBus(
+        load=dict.fromkeys(ALL_JOINTS, 500),
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+        current=dict.fromkeys(ALL_JOINTS, 0),
+    )
+    broken = FakeEffortBus(
+        load=dict.fromkeys(ALL_JOINTS, 500),
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+        fail={"Present_Current"},
+    )
+    for bus in (quiet, broken):
+        effort = _real_arm_with(bus).read_effort()
+        assert effort["gripper"].current_ma is None
+        assert effort["gripper"].load_pct == pytest.approx(50.0), "load must survive"
+
+    live = FakeEffortBus(
+        load=dict.fromkeys(ALL_JOINTS, 500),
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+        current=dict.fromkeys(ALL_JOINTS, 100),
+    )
+    assert _real_arm_with(live).read_effort()["gripper"].current_ma == pytest.approx(650.0)
+
+
+def test_a_simulated_arm_reports_no_effort_rather_than_a_convincing_zero():
+    """There is no weight, friction or payload to strain against. A row of zeroes
+    would make a dry run look like it had measured a grip it never made."""
+    assert NoArm().read_effort() == {}
+
+
+@needs_model
+def test_effort_is_not_sampled_during_a_live_run(studio):
+    """The run loop writes waypoints on a clock over the same serial bus. Stealing
+    time from it would show up as motion jitter, which is the thing the whole motion
+    profile exists to prevent."""
+    calls = []
+
+    class Busy:
+        torque = True
+
+        def read_effort(self):
+            calls.append(1)
+            return {}
+
+    studio.arm = Busy()
+    studio.connected = True
+
+    studio.run_state["active"] = True
+    studio._sample_effort()
+    assert calls == [], "must not touch the bus mid-run"
+
+    studio.run_state["active"] = False
+    studio._sample_effort()
+    assert calls == [1]
+
+
+@needs_model
+def test_a_joint_crossing_its_trip_point_warns_once_not_every_sample(studio):
+    """At two samples a second, a warning per sample would bury the log it is trying
+    to be seen in."""
+    from arm import Effort
+
+    reading = {"gripper": Effort(load_pct=75.0, overload_pct=80.0)}
+
+    class Straining:
+        torque = True
+
+        def read_effort(self):
+            return reading
+
+    studio.arm = Straining()
+    studio.connected = True
+
+    for _ in range(5):
+        studio._effort_at = 0.0
+        studio._sample_effort()
+
+    warnings = [e for e in studio.log if e["level"] == "warn" and "gripper" in e["message"]]
+    assert len(warnings) == 1, f"warned {len(warnings)} times"
+    assert "drops the motor off the bus" in warnings[0]["message"]
+
+    # Easing off and straining again is news again.
+    reading["gripper"] = Effort(load_pct=5.0, overload_pct=80.0)
+    studio._effort_at = 0.0
+    studio._sample_effort()
+    reading["gripper"] = Effort(load_pct=75.0, overload_pct=80.0)
+    studio._effort_at = 0.0
+    studio._sample_effort()
+    assert len([e for e in studio.log if e["level"] == "warn" and "gripper" in e["message"]]) == 2
+
+
+@needs_model
+def test_a_flaky_bus_read_clears_the_reading_instead_of_freezing_it(studio):
+    """A stale load number on screen is worse than no number: it reads as live."""
+
+    class Flaky:
+        torque = True
+        ok = True
+
+        def read_effort(self):
+            if not self.ok:
+                raise RuntimeError("There is no status packet!")
+            from arm import Effort
+
+            return {"gripper": Effort(load_pct=10.0, overload_pct=80.0)}
+
+    arm = Flaky()
+    studio.arm = arm
+    studio.connected = True
+    studio._effort_at = 0.0
+    studio._sample_effort()
+    assert studio.snapshot()["effort"]["joints"]["gripper"]["load"] == 10.0
+
+    arm.ok = False
+    studio._effort_at = 0.0
+    studio._sample_effort()
+    snap = studio.snapshot()["effort"]
+    assert snap["joints"] == {}
+    assert "no status packet" in snap["error"]

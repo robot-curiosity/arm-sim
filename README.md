@@ -49,6 +49,30 @@ Torque ceilings are written to `Torque_Limit`, which is RAM: they reset when the
 powered off, and are re-applied on connect. The EEPROM twin is deliberately left alone,
 since a mistake there would survive the reboot that should undo it.
 
+## Reading effort
+
+The Effort panel shows how hard each servo reports it is working, sampled twice a
+second whenever the arm is connected and not mid-run.
+
+The number is `Present_Load` — the servo's own effort measure, in 0.1% units of full
+torque, signed by the direction it is pushing. **It is not a calibrated force.** It is
+essentially duty cycle, so gearing, friction and the arm's own weight are all mixed
+into it, and there is no honest conversion to newtons at the fingertips.
+
+What makes it worth reading anyway is that it is the *same* quantity the servo's
+overload protection compares against its `Overload_Torque` register — which the studio
+reads from each servo on connect. Every bar is scaled to that servo's real trip point,
+so a full bar means that motor is about to latch its fault and drop off the bus.
+Crossing 80% of the threshold logs a warning once, not once per sample.
+
+`Present_Current` is closer to true torque, and is shown in mA when the firmware
+populates it. Some STS3215 firmware never does, in which case the panel falls back to
+percent rather than printing a `0 mA` that would look like a measurement.
+
+Sampling pauses during a live run: it shares the serial bus with the position writes
+the motion is made of, and that bus is already the thing that says "There is no status
+packet!" when it gets crowded.
+
 ## Input shaping
 
 A smooth profile stops the *command* from containing a sudden change. It does nothing

@@ -55,6 +55,59 @@ TORQUE_LIMIT_FULL = 1000  # the register counts in 0.1% units
 MIN_ARM_TORQUE_PCT = 25.0
 MIN_GRIP_TORQUE_PCT = 5.0
 
+# What the servo reports about how hard it is working.
+#
+# Present_Load is the servo's own effort measure, in 0.1% units of full torque, with
+# bit 10 giving the direction it is pushing. It is *not* a calibrated force: it is
+# duty cycle, so gearing, friction and the arm's own weight are all mixed into it.
+# What makes it the right register to watch anyway is that it is the same quantity
+# the servo's overload protection is comparing against Overload_Torque -- so a
+# reading near that threshold is a genuine prediction of the motor dropping off the
+# bus, not a guess at one.
+LOAD_REGISTER = "Present_Load"
+LOAD_UNITS_PER_PCT = 10.0
+
+# Present_Current is closer to actual torque, since torque is roughly proportional to
+# current. It is unsigned and counts in 6.5 mA steps. Some STS3215 firmware never
+# populates it, which is why nothing depends on it and it is reported only when the
+# servo actually answers with something.
+CURRENT_REGISTER = "Present_Current"
+CURRENT_MA_PER_UNIT = 6.5
+
+# The servo trips when load stays above Overload_Torque for Over_Current_Protection_Time.
+# Warning at this fraction of the servo's own threshold gives the reading time to be
+# seen and acted on before the latch, without crying wolf at ordinary working effort.
+OVERLOAD_REGISTER = "Overload_Torque"
+OVERLOAD_WARN_FRACTION = 0.8
+
+# Used only when a servo will not tell us its own Overload_Torque, so that a missing
+# read degrades to a conservative warning rather than to no warning at all.
+FALLBACK_OVERLOAD_PCT = 80.0
+
+
+@dataclass(frozen=True)
+class Effort:
+    """How hard one servo reports it is working, right now."""
+
+    # Signed percent of full torque. The sign is the direction of push, so a joint
+    # holding a load against gravity reads consistently one way.
+    load_pct: float
+    # The load at which this servo's own protection will latch, read from the servo.
+    overload_pct: float
+    # None when the firmware does not populate Present_Current.
+    current_ma: float | None = None
+
+    @property
+    def strain(self) -> float:
+        """Load as a fraction of the servo's own overload threshold."""
+        if self.overload_pct <= 0:
+            return 0.0
+        return abs(self.load_pct) / self.overload_pct
+
+    @property
+    def straining(self) -> bool:
+        return self.strain >= OVERLOAD_WARN_FRACTION
+
 
 class ForceError(Exception):
     """A grip or torque setting that must not be applied."""
@@ -111,6 +164,10 @@ class ArmLink(Protocol):
         """Push torque ceilings down to the servos."""
         ...
 
+    def read_effort(self) -> dict[str, Effort]:
+        """How hard each servo reports it is working. Empty when nothing can say."""
+        ...
+
     def close(self) -> None: ...
 
 
@@ -146,6 +203,13 @@ class NoArm:
         # would make dry runs look like they had proved something they cannot.
         self.force = force
 
+    def read_effort(self) -> dict[str, Effort]:
+        # Load is what the arm's own weight, friction and whatever it is carrying do
+        # to a real motor. There is no honest number to invent for an arm that has
+        # none of those, and inventing one would make a dry run look like it had
+        # measured a grip it never made.
+        return {}
+
     def close(self) -> None:
         pass
 
@@ -171,6 +235,9 @@ class RealArm:
         )
         self.robot.connect()
         self.torque = True
+        # Read once. Overload_Torque lives in EEPROM and nothing here writes it, so
+        # re-reading it on every sample would spend bus time to learn nothing.
+        self._overload_pct = self._read_overload_thresholds()
 
     def read(self) -> np.ndarray:
         obs = self.robot.get_observation()
@@ -201,6 +268,44 @@ class RealArm:
             # normalize=False: this register counts raw 0.1% units, not joint angles.
             self.robot.bus.write(TORQUE_LIMIT_REGISTER, joint, arm_raw, normalize=False)
         self.robot.bus.write(TORQUE_LIMIT_REGISTER, "gripper", grip_raw, normalize=False)
+
+    def _read_overload_thresholds(self) -> dict[str, float]:
+        try:
+            raw = self.robot.bus.sync_read(OVERLOAD_REGISTER, normalize=False)
+        except Exception:
+            # A servo that will not say gets the conservative default rather than a
+            # threshold of zero, which would read as "already overloaded" forever.
+            return dict.fromkeys(ALL_JOINTS, FALLBACK_OVERLOAD_PCT)
+        out = {}
+        for joint in ALL_JOINTS:
+            value = float(raw.get(joint, 0.0))
+            out[joint] = value if value > 0 else FALLBACK_OVERLOAD_PCT
+        return out
+
+    def read_effort(self) -> dict[str, Effort]:
+        # normalize=False throughout: none of these registers is a joint angle, and
+        # putting them through the position calibration would be nonsense.
+        load = self.robot.bus.sync_read(LOAD_REGISTER, normalize=False)
+
+        # Current is a bonus, not a requirement. A firmware that does not populate it
+        # must not cost us the load reading that does work.
+        try:
+            current = self.robot.bus.sync_read(CURRENT_REGISTER, normalize=False)
+        except Exception:
+            current = {}
+
+        out: dict[str, Effort] = {}
+        for joint, raw in load.items():
+            ma = current.get(joint)
+            out[joint] = Effort(
+                load_pct=float(raw) / LOAD_UNITS_PER_PCT,
+                overload_pct=self._overload_pct.get(joint, FALLBACK_OVERLOAD_PCT),
+                # A flat zero is what a firmware without current sensing reports, and
+                # showing "0 mA" while the arm visibly strains would be a lie about a
+                # measurement rather than an admission of a missing one.
+                current_ma=None if not ma else abs(float(ma)) * CURRENT_MA_PER_UNIT,
+            )
+        return out
 
     def close(self) -> None:
         # Re-engage first so the arm holds where it is rather than falling as the

@@ -198,6 +198,24 @@ input:focus, select:focus { outline: none; border-color: #3f4756; }
 .residual td.warn { color: var(--warn); }
 .residual td.bad { color: var(--danger); }
 
+/* ---------------------------------------------------------------- effort */
+
+.effort { display: grid; grid-template-columns: 62px 1fr 66px; align-items: center; gap: 8px; margin-bottom: 5px; }
+.effort > label { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.effort .track { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; position: relative; }
+.effort .fill { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+.effort .fill.warn { background: var(--warn); }
+.effort .fill.bad { background: var(--danger); }
+/* The bar is scaled to the servo's own overload threshold, so this mark sits at the
+   far end: a full bar means the motor is about to latch and drop off the bus. */
+.effort .track::after {
+  content: ""; position: absolute; right: 0; top: 0; bottom: 0;
+  width: 1px; background: var(--danger); opacity: .55;
+}
+.effort output { color: var(--text); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+.effort output.warn { color: var(--warn); }
+.effort output.bad { color: var(--danger); }
+
 .motion { display: flex; flex-direction: column; gap: 6px; }
 .motion select { flex: 1; min-width: 0; }
 .motion label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }

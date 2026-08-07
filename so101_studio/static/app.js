@@ -84,6 +84,7 @@ function render() {
   renderSliders();
   renderMotion();
   renderShaper();
+  renderEffort();
   renderGrip();
   renderMacroSelect();
   renderSteps();
@@ -319,6 +320,73 @@ async function sendShaper() {
   return out;
 }
 ["skind", "sfreq", "sdamp"].forEach((id) => { $(id).onchange = sendShaper; });
+
+let effortBuilt = false;
+
+function renderEffort() {
+  const e = S.effort;
+  // Same version-skew rule as the other panels: an older server does not send this,
+  // and an empty box would read as "no load" rather than "not asked".
+  $("effortpanel").hidden = !e;
+  if (!e) return;
+
+  const box = $("effortbars");
+  const hint = $("efforthint");
+
+  if (!S.connected) {
+    box.innerHTML = "";
+    effortBuilt = false;
+    hint.textContent =
+      "Needs the real arm. A simulated one has no weight, friction or payload to strain against.";
+    return;
+  }
+  if (e.error) {
+    box.innerHTML = "";
+    effortBuilt = false;
+    hint.textContent = `Could not read load: ${e.error}`;
+    return;
+  }
+  if (S.run && S.run.active) {
+    hint.textContent = "Paused during a run — sampling would steal bus time from the motion.";
+  } else {
+    hint.textContent =
+      "The servo's own effort measure, scaled to the load at which its overload "
+      + "protection latches. Not a calibrated force.";
+  }
+
+  const joints = S.joint_names.filter((j) => e.joints[j]);
+  if (!joints.length) return;
+
+  if (!effortBuilt) {
+    box.innerHTML = "";
+    for (const joint of joints) {
+      const row = document.createElement("div");
+      row.className = "effort";
+      row.dataset.joint = joint;
+      row.innerHTML =
+        `<label title="${joint}">${joint.replace(/_/g, " ")}</label>`
+        + `<div class="track"><div class="fill"></div></div><output></output>`;
+      box.appendChild(row);
+    }
+    effortBuilt = true;
+  }
+
+  for (const row of box.children) {
+    const r = e.joints[row.dataset.joint];
+    if (!r) continue;
+    const cls = r.strain >= 1 ? "bad" : r.strain >= 0.8 ? "warn" : "";
+    const fill = row.querySelector(".fill");
+    fill.style.width = `${Math.min(100, r.strain * 100).toFixed(0)}%`;
+    fill.className = `fill ${cls}`;
+    const out = row.querySelector("output");
+    // Current is the more physical number, so show it when the firmware has one.
+    out.textContent = r.current_ma === null
+      ? `${Math.abs(r.load).toFixed(0)}%`
+      : `${Math.round(r.current_ma)} mA`;
+    out.className = cls;
+    out.title = `${Math.abs(r.load).toFixed(1)}% of torque, overload trips at ${r.overload}%`;
+  }
+}
 
 function renderGrip() {
   const f = S.force;
