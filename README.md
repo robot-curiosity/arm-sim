@@ -123,7 +123,6 @@ one to reach for: lower means gentler and slower, and it is what trades settling
 against ringing. Measured on the bundled macros, profiling cuts peak jerk by 30–43×
 and peak acceleration by ~10×, for 10–30% more time.
 
-
 ## What's here
 
 | path | what |
@@ -179,6 +178,14 @@ real hardware time to learn:
   to where it actually reached rather than the angle originally asked for. Leaving
   the gap in place makes the servo pull hard for as long as the arm is powered, which
   trips its overload protection and drops the motor off the bus.
+- **The grab guard only applies to closing.** An opening grip has nothing to grab, so
+  it can never come up empty.
+- **Engaging torque adopts the current pose first.** A Feetech servo waking up drives
+  to its *stored* goal, not to where it is — so after the arm has been moved by hand
+  with torque off, enabling torque alone snaps it back to whatever was last commanded.
+- **Numbers on screen are read back, not assumed.** Torque ceilings in particular: a
+  request the servo will not grant is reported as the grant, not the request.
+- **EEPROM is never written.** A mistake there survives the reboot that should undo it.
 - In the GUI: dry run is the default, live run needs confirmation and turns the
   header red, space bar stops, and closing the browser tab halts a live run within
   two seconds.
@@ -193,6 +200,12 @@ real hardware time to learn:
   reaches below the surface.
 - **5 DoF.** Position, approach pitch, and roll are controllable; yawing the claw
   sideways independent of the base rotation is not.
+- **Load is not force.** `Present_Load` is duty cycle, not newtons at the fingertips,
+  and effort reporting needs hardware — a simulated arm has nothing to strain against.
+- **The ringing frequency is tuned by hand**, not measured. Watch the arm settle and
+  count the wobbles per second, with the payload you actually carry.
+- **Effort is not sampled during a live run**, because it shares the serial bus with
+  the position writes the motion is made of.
 
 ## Tests
 
