@@ -117,6 +117,8 @@ class Studio:
         self.effort_error = ""
         self._effort_at = 0.0
         self._straining: set[str] = set()
+        self._faulted: dict[str, tuple[str, ...]] = {}
+        self.torque_caps: dict[str, float] = {}
 
         self._render(force=True)
 
@@ -206,6 +208,9 @@ class Studio:
                 "arm_torque": self.force.arm_torque_pct,
                 "min_grip_torque": MIN_GRIP_TORQUE_PCT,
                 "min_arm_torque": MIN_ARM_TORQUE_PCT,
+                # None until a real arm has been asked. The UI must not invent one.
+                "granted_grip_torque": self._granted_torque("gripper"),
+                "granted_arm_torque": self._granted_torque("arm"),
             },
             "poses": {
                 name: {
@@ -251,6 +256,39 @@ class Studio:
             self.arm.apply_force(self.force)
         except Exception as exc:
             self.note(f"could not set torque limits: {exc}", "error")
+            return
+
+        # Read back, do not assume. lerobot's own configure() writes the gripper's
+        # EEPROM Max_Torque_Limit down to 50% on every connect, so a request for more
+        # than that is silently not granted -- and a UI reporting the request rather
+        # than the grant would overstate the force the arm can apply.
+        try:
+            self.torque_caps = self.arm.torque_ceilings()
+        except Exception as exc:
+            # Swallowing this quietly would leave the panel reporting the request as
+            # though it had been granted, which is the exact overstatement the
+            # read-back exists to prevent.
+            self.torque_caps = {}
+            self.note(f"could not read back the torque ceilings: {exc}", "warn")
+
+        for label, requested in (
+            ("gripper", self.force.grip_torque_pct),
+            ("arm", self.force.arm_torque_pct),
+        ):
+            granted = self._granted_torque(label)
+            if granted is not None and granted < requested - 0.5:
+                self.note(
+                    f"{label} torque asked for {requested:.0f}% but the servo granted "
+                    f"{granted:.0f}% — its Max_Torque_Limit is the lower ceiling",
+                    "warn",
+                )
+
+    def _granted_torque(self, which: str) -> float | None:
+        """The ceiling actually in force, or None when the servos did not say."""
+        joints = ["gripper"] if which == "gripper" else list(ARM_JOINTS)
+        values = [self.torque_caps[j] for j in joints if j in self.torque_caps]
+        # The weakest joint is what the arm as a whole can manage.
+        return min(values) if values else None
 
     def disconnect(self) -> None:
         if not self.connected:
@@ -266,6 +304,8 @@ class Studio:
             self.effort = {}
             self.effort_error = ""
             self._straining = set()
+            self._faulted = {}
+            self.torque_caps = {}
             self.note("disconnected — arm left holding position")
 
     # ---------- running ----------
@@ -435,6 +475,8 @@ class Studio:
                     "overload": round(e.overload_pct, 1),
                     "strain": round(e.strain, 3),
                     "current_ma": None if e.current_ma is None else round(e.current_ma, 1),
+                    "temp_c": e.temperature_c,
+                    "faults": list(e.faults),
                 }
                 for joint, e in reading.items()
             }
@@ -452,6 +494,17 @@ class Studio:
                     "warn",
                 )
             self._straining = now
+
+            # A fault the servo is already reporting is not a prediction, so it is an
+            # error rather than a warning -- and it names the cause, which until now
+            # had to be inferred from the arm going quiet.
+            faults = {j: e.faults for j, e in reading.items() if e.faults}
+            for joint, names in sorted(faults.items()):
+                if self._faulted.get(joint) != names:
+                    self.note(f"{joint} reports {', '.join(names)}", "error")
+            for joint in sorted(set(self._faulted) - set(faults)):
+                self.note(f"{joint} cleared its fault")
+            self._faulted = faults
 
 
 class UserError(Exception):

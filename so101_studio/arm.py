@@ -49,6 +49,12 @@ GRIP_HOLD_DEG = 2.0
 TORQUE_LIMIT_REGISTER = "Torque_Limit"
 TORQUE_LIMIT_FULL = 1000  # the register counts in 0.1% units
 
+# The EEPROM ceiling that Torque_Limit sits under. Nothing here writes it -- but
+# lerobot's own SO101Follower.configure() does, on every connect, setting the gripper
+# to 500 (50%) "to avoid burnout". So a request for 100% gripper torque cannot be
+# honoured, and saying it was would be a lie about the force the arm can apply.
+MAX_TORQUE_REGISTER = "Max_Torque_Limit"
+
 # The arm joints hold the arm up. Starve them and it sags or folds under its own
 # weight, so there is a floor no setting may go under. The gripper carries nothing but
 # what it is holding, so it is allowed much lower.
@@ -80,6 +86,28 @@ CURRENT_MA_PER_UNIT = 6.5
 OVERLOAD_REGISTER = "Overload_Torque"
 OVERLOAD_WARN_FRACTION = 0.8
 
+# Heat and the fault byte. Overload is often the tail end of a thermal problem, so the
+# temperature is the leading indicator for the fault the load bars only predict.
+TEMPERATURE_REGISTER = "Present_Temperature"
+STATUS_REGISTER = "Status"
+
+# Straight from the Feetech SDK's own getRxPacketError, which is what turned the
+# servo's byte into the "[RxPacketError] Overload error!" already seen in the log.
+# Read back from the Status register, the same fault is legible without waiting for a
+# transaction to fail against a motor that has already left the bus.
+FAULT_BITS: tuple[tuple[int, str], ...] = (
+    (1, "input voltage"),
+    (2, "angle sensor"),
+    (4, "overheating"),
+    (8, "over-current"),
+    (32, "overload"),
+)
+
+
+def fault_names(status: int) -> tuple[str, ...]:
+    """The faults a servo is reporting in its Status byte. Empty when healthy."""
+    return tuple(name for bit, name in FAULT_BITS if int(status) & bit)
+
 # Used only when a servo will not tell us its own Overload_Torque, so that a missing
 # read degrades to a conservative warning rather than to no warning at all.
 FALLBACK_OVERLOAD_PCT = 80.0
@@ -96,6 +124,9 @@ class Effort:
     overload_pct: float
     # None when the firmware does not populate Present_Current.
     current_ma: float | None = None
+    temperature_c: float | None = None
+    # What the servo says is wrong with it, right now. Empty when healthy.
+    faults: tuple[str, ...] = ()
 
     @property
     def strain(self) -> float:
@@ -168,6 +199,10 @@ class ArmLink(Protocol):
         """How hard each servo reports it is working. Empty when nothing can say."""
         ...
 
+    def torque_ceilings(self) -> dict[str, float]:
+        """The torque ceiling each servo actually granted, in percent. Empty if unknown."""
+        ...
+
     def close(self) -> None: ...
 
 
@@ -210,6 +245,10 @@ class NoArm:
         # measured a grip it never made.
         return {}
 
+    def torque_ceilings(self) -> dict[str, float]:
+        # A ceiling is a property of a servo, and there is none here to ask.
+        return {}
+
     def close(self) -> None:
         pass
 
@@ -238,6 +277,10 @@ class RealArm:
         # Read once. Overload_Torque lives in EEPROM and nothing here writes it, so
         # re-reading it on every sample would spend bus time to learn nothing.
         self._overload_pct = self._read_overload_thresholds()
+        # What each servo will actually accept as a torque ceiling. Filled in by
+        # apply_force, which reads the register back rather than assuming the write
+        # landed whole.
+        self._granted_pct: dict[str, float] = {}
 
     def read(self) -> np.ndarray:
         obs = self.robot.get_observation()
@@ -268,6 +311,34 @@ class RealArm:
             # normalize=False: this register counts raw 0.1% units, not joint angles.
             self.robot.bus.write(TORQUE_LIMIT_REGISTER, joint, arm_raw, normalize=False)
         self.robot.bus.write(TORQUE_LIMIT_REGISTER, "gripper", grip_raw, normalize=False)
+        self._granted_pct = self._read_granted_torque()
+
+    def _read_granted_torque(self) -> dict[str, float]:
+        """What ceiling each servo actually ended up with, as a percent of full torque.
+
+        Read back rather than assumed. Torque_Limit sits under the EEPROM
+        Max_Torque_Limit, which lerobot's own configure() sets to 500 on the gripper --
+        so a 100% request cannot land there. Measuring both and taking the lower of the
+        two is honest whichever way a given firmware enforces the ceiling, and does not
+        depend on the datasheet being right about which register wins.
+        """
+        try:
+            granted = self.robot.bus.sync_read(TORQUE_LIMIT_REGISTER, normalize=False)
+            ceiling = self.robot.bus.sync_read(MAX_TORQUE_REGISTER, normalize=False)
+        except Exception:
+            # Unknown is not the same as unlimited, but reporting a cap we failed to
+            # read would be worse: it would put a number on screen that came from here
+            # rather than from the arm.
+            return {}
+        out = {}
+        for joint in ALL_JOINTS:
+            values = [float(v) for v in (granted.get(joint), ceiling.get(joint)) if v]
+            if values:
+                out[joint] = min(values) / TORQUE_LIMIT_FULL * 100.0
+        return out
+
+    def torque_ceilings(self) -> dict[str, float]:
+        return dict(self._granted_pct)
 
     def _read_overload_thresholds(self) -> dict[str, float]:
         try:
@@ -287,16 +358,19 @@ class RealArm:
         # putting them through the position calibration would be nonsense.
         load = self.robot.bus.sync_read(LOAD_REGISTER, normalize=False)
 
-        # Current is a bonus, not a requirement. A firmware that does not populate it
+        # These are a bonus, not a requirement. A firmware that does not populate one
         # must not cost us the load reading that does work.
-        try:
-            current = self.robot.bus.sync_read(CURRENT_REGISTER, normalize=False)
-        except Exception:
-            current = {}
+        extra = {}
+        for register in (CURRENT_REGISTER, TEMPERATURE_REGISTER, STATUS_REGISTER):
+            try:
+                extra[register] = self.robot.bus.sync_read(register, normalize=False)
+            except Exception:
+                extra[register] = {}
 
         out: dict[str, Effort] = {}
         for joint, raw in load.items():
-            ma = current.get(joint)
+            ma = extra[CURRENT_REGISTER].get(joint)
+            temp = extra[TEMPERATURE_REGISTER].get(joint)
             out[joint] = Effort(
                 load_pct=float(raw) / LOAD_UNITS_PER_PCT,
                 overload_pct=self._overload_pct.get(joint, FALLBACK_OVERLOAD_PCT),
@@ -304,6 +378,8 @@ class RealArm:
                 # showing "0 mA" while the arm visibly strains would be a lie about a
                 # measurement rather than an admission of a missing one.
                 current_ma=None if not ma else abs(float(ma)) * CURRENT_MA_PER_UNIT,
+                temperature_c=None if not temp else float(temp),
+                faults=fault_names(extra[STATUS_REGISTER].get(joint) or 0),
             )
         return out
 

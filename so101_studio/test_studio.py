@@ -37,7 +37,7 @@ import runner  # noqa: E402
 from arm import NoArm, grip_stalled  # noqa: E402
 from chain import Chain  # noqa: E402
 from server import Studio, UserError, handle_command  # noqa: E402
-from state import ALL_JOINTS, Library, Macro, MacroStep, Pose  # noqa: E402
+from state import ALL_JOINTS, ARM_JOINTS, Library, Macro, MacroStep, Pose  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 URDF = REPO / "SO101" / "so101_new_calib.urdf"
@@ -856,12 +856,23 @@ def test_watchdog_halts_a_live_run_when_the_browser_goes_quiet(studio):
 class FakeEffortBus:
     """A servo bus that answers the read-only effort registers."""
 
-    def __init__(self, load=None, overload=None, current=None, fail=()):
+    def __init__(
+        self, load=None, overload=None, current=None, fail=(),
+        temperature=None, status=None, granted=None, ceiling=None,
+    ):
         self.load = load or dict.fromkeys(ALL_JOINTS, 0)
         self.overload = overload
         self.current = current
+        self.temperature = temperature
+        self.status = status
+        self.granted = granted
+        self.ceiling = ceiling
         self.fail = set(fail)
         self.reads: list[tuple[str, bool]] = []
+        self.writes: list[tuple] = []
+
+    def write(self, data_name, motor, value, *, normalize=True, num_retry=0):
+        self.writes.append((data_name, motor, value, normalize))
 
     def sync_read(self, data_name, motors=None, *, normalize=True, num_retry=0):
         self.reads.append((data_name, normalize))
@@ -873,6 +884,14 @@ class FakeEffortBus:
             return dict(self.overload if self.overload is not None else {})
         if data_name == "Present_Current":
             return dict(self.current if self.current is not None else {})
+        if data_name == "Present_Temperature":
+            return dict(self.temperature or {})
+        if data_name == "Status":
+            return dict(self.status or {})
+        if data_name == "Torque_Limit":
+            return dict(self.granted or {})
+        if data_name == "Max_Torque_Limit":
+            return dict(self.ceiling or {})
         raise AssertionError(f"unexpected register {data_name}")
 
 
@@ -1056,3 +1075,140 @@ def test_a_flaky_bus_read_clears_the_reading_instead_of_freezing_it(studio):
     snap = studio.snapshot()["effort"]
     assert snap["joints"] == {}
     assert "no status packet" in snap["error"]
+
+
+def test_the_fault_byte_is_decoded_with_the_sdks_own_bits():
+    """These are the bits scservo_sdk's getRxPacketError uses -- the same decode that
+    produced '[RxPacketError] Overload error!' in the log. Reading Status gets the
+    same answer without having to wait for a transaction to fail against a motor that
+    has already left the bus."""
+    from arm import fault_names
+
+    assert fault_names(0) == ()
+    assert fault_names(32) == ("overload",)
+    assert fault_names(4) == ("overheating",)
+    assert fault_names(1 | 8) == ("input voltage", "over-current")
+    # Bit 16 is not one of the SDK's five and must not be invented into a fault.
+    assert fault_names(16) == ()
+
+
+def test_a_faulting_servo_is_reported_by_name_alongside_its_heat():
+    bus = FakeEffortBus(
+        load=dict.fromkeys(ALL_JOINTS, 200),
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+        temperature=dict.fromkeys(ALL_JOINTS, 41) | {"gripper": 68},
+        status=dict.fromkeys(ALL_JOINTS, 0) | {"gripper": 32},
+    )
+    effort = _real_arm_with(bus).read_effort()
+
+    assert effort["gripper"].faults == ("overload",)
+    assert effort["gripper"].temperature_c == 68.0
+    assert effort["shoulder_pan"].faults == ()
+
+
+def test_missing_heat_or_status_does_not_cost_the_load_reading():
+    """Same rule as current: the optional extras are a bonus, never a dependency."""
+    bus = FakeEffortBus(
+        load=dict.fromkeys(ALL_JOINTS, 300),
+        overload=dict.fromkeys(ALL_JOINTS, 80),
+        fail={"Present_Temperature", "Status", "Present_Current"},
+    )
+    effort = _real_arm_with(bus).read_effort()
+
+    assert effort["gripper"].load_pct == pytest.approx(30.0)
+    assert effort["gripper"].temperature_c is None
+    assert effort["gripper"].faults == ()
+
+
+def test_the_torque_ceiling_reported_is_the_one_the_servo_granted():
+    """lerobot's own SO101Follower.configure() writes the gripper's EEPROM
+    Max_Torque_Limit down to 500 on every connect, so asking for 100% cannot be
+    honoured. Reading it back rather than echoing the request is what stops the panel
+    from overstating the force the arm can apply."""
+    from arm import ForceSettings, RealArm
+
+    bus = FakeEffortBus(
+        # What the servos accepted into Torque_Limit...
+        granted=dict.fromkeys(ALL_JOINTS, 1000),
+        # ...under an EEPROM ceiling that is lower for the gripper.
+        ceiling=dict.fromkeys(ALL_JOINTS, 1000) | {"gripper": 500},
+    )
+    link = object.__new__(RealArm)
+    link.robot = type("R", (), {"bus": bus})()
+    link._granted_pct = {}
+    link.apply_force(ForceSettings(grip_torque_pct=100.0, arm_torque_pct=100.0))
+
+    caps = link.torque_ceilings()
+    assert caps["gripper"] == pytest.approx(50.0), "must report the EEPROM ceiling"
+    assert caps["shoulder_pan"] == pytest.approx(100.0)
+
+
+def test_an_unreadable_ceiling_is_reported_as_unknown_not_as_unlimited():
+    """A cap invented here would look like it came from the arm."""
+    from arm import ForceSettings, RealArm
+
+    bus = FakeEffortBus(fail={"Torque_Limit", "Max_Torque_Limit"})
+    link = object.__new__(RealArm)
+    link.robot = type("R", (), {"bus": bus})()
+    link._granted_pct = {}
+    link.apply_force(ForceSettings())
+    assert link.torque_ceilings() == {}
+
+
+@needs_model
+def test_a_torque_request_the_servo_will_not_grant_is_said_out_loud(studio):
+    from arm import ForceSettings
+
+    class Capped:
+        torque = True
+
+        def apply_force(self, force):
+            pass
+
+        def torque_ceilings(self):
+            return dict.fromkeys(ARM_JOINTS, 100.0) | {"gripper": 50.0}
+
+    studio.arm = Capped()
+    studio.connected = True
+    studio.force = ForceSettings(grip_torque_pct=100.0, arm_torque_pct=100.0)
+    studio.push_force()
+
+    warned = [e["message"] for e in studio.log if e["level"] == "warn"]
+    assert any("gripper torque asked for 100% but the servo granted 50%" in m for m in warned)
+    assert not any("arm torque asked" in m for m in warned), "arm was granted in full"
+
+    force = studio.snapshot()["force"]
+    assert force["granted_grip_torque"] == 50.0
+    assert force["granted_arm_torque"] == 100.0
+
+
+@needs_model
+def test_an_unknown_ceiling_is_sent_as_null_so_the_page_cannot_invent_one(studio):
+    assert studio.snapshot()["force"]["granted_grip_torque"] is None
+
+
+@needs_model
+def test_a_servo_fault_is_logged_once_by_name_and_again_when_it_clears(studio):
+    from arm import Effort
+
+    state = {"faults": ("overload",)}
+
+    class Faulting:
+        torque = True
+
+        def read_effort(self):
+            return {"gripper": Effort(load_pct=5.0, overload_pct=25.0, faults=state["faults"])}
+
+    studio.arm = Faulting()
+    studio.connected = True
+    for _ in range(4):
+        studio._effort_at = 0.0
+        studio._sample_effort()
+
+    errors = [e["message"] for e in studio.log if e["level"] == "error"]
+    assert errors == ["gripper reports overload"], errors
+
+    state["faults"] = ()
+    studio._effort_at = 0.0
+    studio._sample_effort()
+    assert any("gripper cleared its fault" in e["message"] for e in studio.log)

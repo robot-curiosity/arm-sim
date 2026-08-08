@@ -45,6 +45,14 @@ Grip and torque are editable live too:
 | **grip torque** | Ceiling on gripper current. Low enough cannot crush, and cannot overload |
 | **arm torque** | Ceiling on arm-joint current. Floored at 25%, because the arm has to hold itself up |
 
+**A torque request is not always granted.** lerobot's own `SO101Follower.configure()`
+writes the gripper's EEPROM `Max_Torque_Limit` down to 500 — 50% — on every connect,
+"to avoid burnout", along with `Overload_Torque` = 25. So asking for 100% gripper
+torque gets you 50%, and the gripper's overload latches at a quarter of full load
+rather than the 80% the arm joints allow. The panel reads `Torque_Limit` and
+`Max_Torque_Limit` back after writing and reports the lower of the two, so what is on
+screen is the ceiling actually in force rather than the one requested.
+
 Torque ceilings are written to `Torque_Limit`, which is RAM: they reset when the arm is
 powered off, and are re-applied on connect. The EEPROM twin is deliberately left alone,
 since a mistake there would survive the reboot that should undo it.
@@ -64,6 +72,13 @@ overload protection compares against its `Overload_Torque` register — which th
 reads from each servo on connect. Every bar is scaled to that servo's real trip point,
 so a full bar means that motor is about to latch its fault and drop off the bus.
 Crossing 80% of the threshold logs a warning once, not once per sample.
+
+Alongside the load, each servo reports its temperature and a fault byte. The fault bits
+are decoded with the Feetech SDK's own `getRxPacketError` values — voltage, angle
+sensor, overheating, over-current, overload — so a motor that has latched says *why*,
+by name, instead of being inferred from the arm going quiet. A live fault takes over
+the row and is logged once as an error; the hint line carries the hottest servo, since
+overload is often the tail end of a thermal problem.
 
 `Present_Current` is closer to true torque, and is shown in mA when the firmware
 populates it. Some STS3215 firmware never does, in which case the panel falls back to

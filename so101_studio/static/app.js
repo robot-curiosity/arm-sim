@@ -379,12 +379,27 @@ function renderEffort() {
     fill.style.width = `${Math.min(100, r.strain * 100).toFixed(0)}%`;
     fill.className = `fill ${cls}`;
     const out = row.querySelector("output");
-    // Current is the more physical number, so show it when the firmware has one.
-    out.textContent = r.current_ma === null
-      ? `${Math.abs(r.load).toFixed(0)}%`
-      : `${Math.round(r.current_ma)} mA`;
-    out.className = cls;
-    out.title = `${Math.abs(r.load).toFixed(1)}% of torque, overload trips at ${r.overload}%`;
+    const faults = r.faults || [];
+    // A fault the servo is already reporting beats any number about how close it is
+    // to one — that prediction has already come true.
+    out.textContent = faults.length
+      ? faults[0].toUpperCase()
+      : r.current_ma === null
+        ? `${Math.abs(r.load).toFixed(0)}%`
+        : `${Math.round(r.current_ma)} mA`;
+    out.className = faults.length ? "bad" : cls;
+    if (faults.length) fill.className = "fill bad";
+    const bits = [`${Math.abs(r.load).toFixed(1)}% of torque, overload trips at ${r.overload}%`];
+    if (r.temp_c !== null && r.temp_c !== undefined) bits.push(`${r.temp_c}°C`);
+    if (faults.length) bits.push(`fault: ${faults.join(", ")}`);
+    out.title = bits.join(" · ");
+  }
+
+  const hottest = joints
+    .map((j) => e.joints[j].temp_c)
+    .filter((t) => t !== null && t !== undefined);
+  if (hottest.length) {
+    hint.textContent += ` Hottest servo ${Math.max(...hottest)}°C.`;
   }
 }
 
@@ -402,9 +417,23 @@ function renderGrip() {
   // would then reject.
   $("fgriptq").min = f.min_grip_torque;
   $("farmtq").min = f.min_arm_torque;
-  $("griphint").textContent = S.connected
-    ? "Torque ceilings reset when the arm is powered off, and are re-applied on connect."
-    : "Applied to the servos on connect. Guard and firmness apply to live runs only.";
+
+  // What the servos actually granted, which is not always what was asked for: the
+  // EEPROM Max_Torque_Limit is the lower ceiling, and lerobot writes the gripper's
+  // down to 50% on every connect. Reporting the request instead would overstate the
+  // force the arm can apply.
+  const short = [
+    ["grip", f.granted_grip_torque, f.grip_torque],
+    ["arm", f.granted_arm_torque, f.arm_torque],
+  ].filter(([, granted, want]) => granted !== null && granted !== undefined && granted < want - 0.5);
+
+  $("griphint").textContent = short.length
+    ? short.map(([n, granted, want]) =>
+        `${n} asked ${Math.round(want)}% but the servo grants ${Math.round(granted)}%`).join("; ")
+      + " — its Max_Torque_Limit is the lower ceiling."
+    : S.connected
+      ? "Torque ceilings reset when the arm is powered off, and are re-applied on connect."
+      : "Applied to the servos on connect. Guard and firmness apply to live runs only.";
   const busy = !!(S.run && S.run.active);
   box.querySelectorAll("input").forEach((i) => { i.disabled = busy; });
 }
